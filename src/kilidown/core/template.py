@@ -1,16 +1,13 @@
 import os
 import re
-import stat
 import string
 import tomllib
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
 
-import win32con
-import win32file
-
 from kilidown.domain import Failure, Media, require
+from kilidown.ports.volumes import within
 
 
 @lru_cache(maxsize=8)
@@ -60,30 +57,6 @@ def local_environment():
     } | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def within(root: Path, p: Path):
-    root = root.absolute()
-    p = p.absolute()
-    require(
-        p.is_relative_to(root)
-        and ".." not in p.parts
-        and root.drive
-        and not root.drive.startswith("\\\\"),
-        "PATH_INVALID",
-    )
-    for f in [p, *p.parents]:
-        try:
-            st = f.lstat()
-        except FileNotFoundError:
-            continue
-        require(
-            not (getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-            and not (stat.S_ISREG(st.st_mode) and st.st_nlink > 1),
-            "PATH_INVALID",
-        )
-    require(p.resolve().is_relative_to(root.resolve()), "PATH_INVALID")
-    return p
-
-
 def configured_roots():
     cfg = home() / "config.toml"
     roots = {"default": str((workspace() or home().parent) / ".kilidown-output")}
@@ -108,11 +81,6 @@ def root_for(root_id="default"):
         and not home().is_relative_to(root),
         "PATH_INVALID",
     )
-    require(
-        win32file.GetDriveType(root.anchor) == win32con.DRIVE_FIXED,
-        "PATH_INVALID",
-        "Use a local fixed drive",
-    )
     return within(root, root)
 
 
@@ -125,7 +93,7 @@ def clip(s, n):
 
 
 BAD = r'[<>:"/\\|?*\x00-\x1f]'
-DEVICE = r"(?i)(?:CON|AUX|PRN|NUL|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?"
+DEVICE = r"(?i)(?:CON|CONIN\$|CONOUT\$|AUX|PRN|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\..*)?"
 
 
 def clean(value):
