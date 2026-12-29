@@ -1,4 +1,6 @@
+import asyncio
 import json
+import time
 
 import httpx
 import pytest
@@ -71,6 +73,55 @@ async def test_jobs_and_sse(api):
     assert data["status"] == "cancelled" and data["progress_percent"] == 100
     assert done.startswith("event: done\n")
     assert (await api.get("/api/jobs/unknown/events")).status_code == 404
+
+
+async def test_retry_guards(api, store):
+    jid = store.submit({"inputs": ["AV1"]})["job_id"]
+    path = f"/api/jobs/{jid}/retry_failed"
+    assert (await api.post("/api/jobs/missing/retry_failed")).status_code == 404
+    assert (await api.post(path)).status_code == 409
+    store.control(jid, "pause")
+    assert (await api.post(path)).status_code == 409
+    store.control(jid, "cancel")
+    token = api.headers.pop("X-Kilidown-Token")
+    for headers in ({}, {"X-Kilidown-Token": "wrong"}):
+        response = await api.post(path, headers=headers)
+        assert response.status_code == 403 and token not in response.text
+    api.headers["X-Kilidown-Token"] = token
+    store.hit("RATE_LIMITED_412")
+    response = await api.post(path)
+    assert response.status_code == 429
+    info = response.json()["error"]
+    assert info["next_retry"] > time.time() and info["retry_after_sec"] > 0
+    assert store.status(jid)["status"] == "cancelled"
+
+
+async def test_retry_mixed_terminal_job(api, store):
+    jid = store.submit({"inputs": ["AV1", "AV2", "AV3"]})["job_id"]
+    path = f"/api/jobs/{jid}"
+    store.finish(store.claim("worker"), "completed")
+    task = store.claim("worker")
+    store.tick(task, "downloading", progress=(50, 150, "yutto"))
+    store.finish(task, "failed", Failure("NETWORK_TIMEOUT"))
+    store.control(jid, "cancel")
+    before = (await api.get(path)).json()["data"]
+    assert before["counts"] == {"completed": 1, "failed": 1, "cancelled": 1}
+    assert before["progress_percent"] == 100
+    failed = before["items"][1]
+    assert failed["error"]["failed_stage"] == "downloading"
+    assert (failed["downloaded_bytes"], failed["estimated_bytes"]) == (50, 150)
+    retry = path + "/retry_failed"
+    stale = {"expected": {"failed": 1, "cancelled": 0}}
+    assert (await api.post(retry, json=stale)).status_code == 409
+    expected = {"failed": 1, "cancelled": 1}
+    responses = await asyncio.gather(*(api.post(retry, json={"expected": expected}) for _ in range(2)))
+    assert sorted(r.status_code for r in responses) == [200, 409]
+    receipt = next(r.json()["data"] for r in responses if r.status_code == 200)
+    assert receipt["affected"] == expected
+    after = (await api.get(path)).json()["data"]
+    assert after["counts"] == {"completed": 1, "queued": 2}
+    assert after["items"][0] == before["items"][0]
+    assert all(i["error"] is None for i in after["items"])
 
 
 async def test_api(api, client):
