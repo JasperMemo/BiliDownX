@@ -233,6 +233,11 @@ def test_drawer_conflict_clear_undo_and_single_submit():
         await tick();
         assert.equal(latest("清空").disabled,false);
         await stage([first]);
+        globalThis.confirm = message => {
+          assert.match(message,/2 个来源.*2 条.*撤销仅限本页/);
+          return true;
+        };
+        latest("清空").click();
         latest("清空").click();
         await tick();
         assert.equal((await api.basket()).selections.length,0);
@@ -449,5 +454,105 @@ def test_basket_summary_uses_effective_policies_and_invalidates_late_preview():
         assert.equal(node("#basket-report").innerHTML,"");
         assert.ok(node("#basket-submit").disabled);
         await node("#basket-submit").onclick();
+        """
+    )
+
+
+def test_clear_conflict_refresh_preserves_concurrent_add_and_only_undoes_acknowledged_rows():
+    javascript(
+        DOM
+        + """
+        import {basketDrawer} from "./js/workspace.js";
+        const item = (ref,mid) => ({ref,source:{kind:"up",mid}});
+        const first = [item("av1",1),item("av4",1)];
+        const second = item("av2",2), third = item("av3",3), concurrent = item("av5",4);
+        let basket = {revision:10,selections:[first[0],second,third,first[1]]};
+        const writes = [];
+        let reads = 0, confirmations = 0, allow = false;
+        globalThis.confirm = message => {
+          confirmations++;
+          assert.match(message,/3 个来源.*4 条.*撤销仅限本页/);
+          return allow;
+        };
+        basketDrawer({
+          basket:async () => { reads++; return structuredClone(basket) },
+          basketEdit:async body => {
+            writes.push(body);
+            if (body.action === "add") {
+              assert.equal(body.revision,12);
+              assert.deepEqual(body.items,first);
+              basket = {revision:13,selections:[...basket.selections,...body.items]};
+              return structuredClone(basket);
+            }
+            assert.equal(body.action,"remove_source");
+            if (body.source.mid === 1) {
+              basket = {revision:11,selections:[second,third]};
+              return structuredClone(basket);
+            }
+            assert.equal(body.source.mid,2);
+            basket = {revision:12,selections:[second,third,concurrent],previous:null};
+            throw Object.assign(Error("revision"),{status:409});
+          },
+        },assert.fail);
+        await node("#open-basket").onclick();
+        latest("清空").click();
+        await tick();
+        assert.equal(writes.length,0);
+        assert.equal(reads,1);
+        allow = true;
+        const clear = latest("清空");
+        clear.click();
+        clear.click();
+        await tick();
+        assert.equal(confirmations,2);
+        assert.equal(reads,2);
+        assert.deepEqual(writes.map(b => [b.revision,b.source.mid]),[[10,1],[11,2]]);
+        assert.match(node(".feedback").textContent,/版本冲突.*2 条未清空.*共 3 条/);
+        assert.ok(latest("暂存篮 · 已选 0 / 3"));
+        assert.equal(latest("撤销").disabled,false);
+        latest("撤销").click();
+        await tick();
+        assert.equal(writes.length,3);
+        assert.deepEqual(basket.selections,[second,third,concurrent,...first]);
+        """
+    )
+
+
+def test_clear_unknown_response_failed_refresh_and_recovery():
+    javascript(
+        DOM
+        + """
+        import {basketDrawer} from "./js/workspace.js";
+        const items = [1,2,3].map(mid => ({ref:"av"+mid,source:{kind:"up",mid}}));
+        globalThis.confirm = () => true;
+        const writes = [];
+        let reads = 0;
+        basketDrawer({
+          basket:async () => {
+            reads++;
+            if (reads === 1) return {revision:0,selections:items};
+            if (reads === 2) throw new TypeError("offline");
+            return {revision:2,selections:items.slice(2)};
+          },
+          basketEdit:async body => {
+            writes.push(body);
+            if (body.revision === 0) return {revision:1,selections:items.slice(1)};
+            if (body.revision === 1) throw new TypeError("lost response");
+            return {revision:3,selections:[items[2],items[0]]};
+          },
+        },assert.fail);
+        await node("#open-basket").onclick();
+        latest("清空").click();
+        await tick();
+        assert.equal(writes.length,2);
+        assert.equal(reads,2);
+        assert.match(node(".feedback").textContent,/待核对.*刷新失败/);
+        assert.equal(latest("撤销").disabled,true);
+        latest("刷新草稿").click();
+        await tick();
+        assert.equal(latest("撤销").disabled,false);
+        latest("撤销").click();
+        await tick();
+        assert.deepEqual(writes[2],{revision:2,action:"add",items:[items[0]]});
         """
     )

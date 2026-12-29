@@ -272,7 +272,10 @@ export function basketDrawer(api, submitted, app = {}) {
     const count = visibleRows(state, view).filtered.length;
     const pages = Math.max(1, Math.ceil(count / view.pageSize));
     view.page = Math.min(pages, view.page);
-    renderDrawer(draft, state, dispatch, view);
+    // A refreshed server snapshot may describe another window's last edit.
+    // Only offer this page's acknowledged removals after a batch operation.
+    const basket = restore ? { ...state.basket, previous: restore.length ? restore : null } : state.basket;
+    renderDrawer(draft, { ...state, basket }, dispatch, view);
     summary.textContent = state.conflict ? "" : basketSummary(state.basket, app);
     $("#basket-page").textContent = `${view.page} / ${pages}`;
     prev.disabled = view.page === 1;
@@ -305,7 +308,7 @@ export function basketDrawer(api, submitted, app = {}) {
     } catch (err) {
       if (err.status === 409) {
         state = updateDrawer(state, { type: "conflict" });
-        plan = restore = null;
+        plan = null;
       }
       feedback(status, err.status === 429 ? "风控冷却中，请稍后手动重试" : errorText(err), true);
     } finally {
@@ -319,30 +322,55 @@ export function basketDrawer(api, submitted, app = {}) {
     replace(updated);
     restore = null;
   }
-  async function removeRows(all) {
-    const original = state.basket.selections;
-    // J1 accepts one source per revision. Keep the successful subset undoable on partial failure.
-    const changes = new Map();
-    original.forEach((item, index) => {
-      if (all) changes.set(JSON.stringify(item.source), { source: item.source });
-      else if (state.checked.has(index)) changes.set(index, { source: item.source, item });
-    });
+  function clearBasket() {
+    const items = state.basket.selections;
+    const sources = new Map(items.map(item => [JSON.stringify(item.source), item.source]));
+    if (!items.length || !confirm(`确认清空 ${sources.size} 个来源的 ${items.length} 条暂存项？逐来源清空，撤销仅限本页。`)) return;
+    const changes = Array.from(sources.values(), source => ({ source }));
+    return run(() => removeRows(items, changes, "清空"));
+  }
+  async function removeRows(items, changes, action) {
     const removed = new Set();
-    for (const [key, change] of changes) {
-      await edit({ action: "remove_source", ...change });
-      removed.add(key);
-      if (changes.size > 1) {
-        restore = original.filter((item, index) => removed.has(all ? JSON.stringify(item.source) : index));
+    plan = null;
+    report.textContent = "";
+    try {
+      for (const change of changes) {
+        const revision = state.basket.revision;
+        const updated = await api.basketEdit({ action: "remove_source", revision, ...change });
+        if (updated?.revision !== revision + 1 || !Array.isArray(updated.selections)) {
+          throw Error("移除响应异常");
+        }
+        replace(updated);
+        removed.add(change.item || JSON.stringify(change.source));
       }
+      return `已${action} ${items.length} 条，撤销仅限本页。`;
+    } catch (err) {
+      const unknown = !(err.status >= 400 && err.status < 500) || err.status === 408;
+      const reason = unknown ? "响应待核对" : err.status === 409 ? "版本冲突" : errorText(err);
+      try {
+        await reload();
+      } catch {
+        state = updateDrawer(state, { type: "conflict" });
+        throw Error(`${action}已停止（${reason}），刷新失败，剩余条数待核对。请刷新草稿。`);
+      }
+      const current = state.basket.selections;
+      const present = new Set(current.map(item => JSON.stringify(item)));
+      const remaining = items.filter(item => present.has(JSON.stringify(item))).length;
+      throw Error(`${action}已停止（${reason}），原有条目中还剩 ${remaining} 条未${action}，当前全篮共 ${current.length} 条。`);
+    } finally {
+      // Never use server undo here. It could revert a concurrent addition.
+      restore = items.filter(item => removed.has(item) || removed.has(JSON.stringify(item.source)));
     }
   }
   function dispatch(action) {
     if (loading) return;
     if (action.type === "refresh") return run(reload);
     if (state.conflict) return;
-    if (action.type === "clear") return run(() => removeRows(true));
-    if (action.type === "undo") return run(() => edit(restore ?
-      { action: "add", items: restore } : { action: "undo" }));
+    if (action.type === "clear") return clearBasket();
+    if (action.type === "undo") {
+      if (restore && !restore.length) return;
+      return run(() => edit(restore ? { action: "add", items: restore } : { action: "undo" }));
+    }
     if (action.type === "removeSource") return run(() => edit({
       action: "remove_source", source: action.source, item: state.basket.selections[action.index],
     }));
@@ -358,7 +386,9 @@ export function basketDrawer(api, submitted, app = {}) {
   }
   async function reload() {
     const basket = await api.basket();
-    if (basket.revision !== state.basket.revision) restore = null;
+    if (!Number.isSafeInteger(basket?.revision) || !Array.isArray(basket.selections)) {
+      throw Error("暂存篮响应异常");
+    }
     replace(basket);
   }
   $("#open-basket").onclick = () => {
@@ -367,7 +397,11 @@ export function basketDrawer(api, submitted, app = {}) {
   };
   prev.onclick = () => { view.page--; render(); };
   next.onclick = () => { view.page++; render(); };
-  remove.onclick = () => run(() => removeRows(false));
+  remove.onclick = () => {
+    const items = state.basket.selections.filter((item, index) => state.checked.has(index));
+    const changes = items.map(item => ({ source: item.source, item }));
+    return run(() => removeRows(items, changes, "移除"));
+  };
   preview.onclick = () => run(async () => {
     plan = null;
     completed.clear();
