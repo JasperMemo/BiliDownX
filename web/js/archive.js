@@ -1,3 +1,5 @@
+import { mountRelocate } from "../features/relocate/relocate.js";
+import { mountRepair } from "../features/repair/repair.js";
 import { preview, validatePreset } from "./model.js";
 import { $, $$, assetBadges, assetFields, assetStatus, badge, busy, empty, errorText, esc, feedback, icon,
   options, pager, presetLabel, readAssets, toast } from "./ui.js";
@@ -31,7 +33,15 @@ function entry(row, scan) {
     ${assets.map(a => `<div><div class="tags">${badge((a.primary ?? (a === media)) ? "主件" : "附件")}${assetBadges([a])}
       ${esc([a.lang, a.format].filter(Boolean).join(" · "))}
       ${badge(assetStatus(a.state, a.diagnostic), issues.has(a) ? "bad" : "")}</div>
-      <code>${esc(a.abs_path)}</code></div>`).join("")}</article>`;
+      <code>${esc(a.abs_path)}</code>
+      ${a.asset_id ? `<details><summary>重新定位</summary>
+        <form class="stack" data-locate="${esc(a.asset_id)}">
+          <label>同一归档根目录内的相对路径，每行一个
+            <textarea required rows="2" placeholder="新目录/文件名"></textarea>
+          </label><button>核对候选文件</button>
+        </form><div class="location stack" role="status"></div></details>` : ""}</div>`).join("")}
+    ${row.archive_id ? `<div class="stack"><button data-repair="${esc(row.archive_id)}">核验并仅补附件</button>
+      <div class="repair stack" role="status"></div></div>` : ""}</article>`;
 }
 function renderReport(result, scans) {
   if (result.checked === 0) return '<div class="notice">暂无已登记资产可供核验。</div>';
@@ -80,6 +90,63 @@ export function library({ api }) {
       for (const b of $$("[data-page]", list)) b.onclick = () => load(+b.dataset.page);
     } catch (err) { if (rev === revision) feedback(message, errorText(err), true); }
   }
+  list.onsubmit = async event => {
+    event.preventDefault();
+    const form = event.target, button = $("button", form), panel = form.nextElementSibling;
+    if (button.disabled) return;
+    const input = $("textarea", form);
+    const candidates = input.value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (!candidates.length || candidates.length > 100 ||
+        candidates.some(name => /^(?:[\\/]|[a-z]:)|:|(?:^|[\\/])\.\.(?:[\\/]|$)/i.test(name))) {
+      return feedback(panel, "请填写 1–100 个同根相对路径", true);
+    }
+    const rev = revision;
+    busy(button, true);
+    input.disabled = true;
+    feedback(panel, "正在核对文件内容…");
+    try {
+      const result = await api.libraryLocate({ asset_id: form.dataset.locate, candidates });
+      if (rev !== revision) return;
+      mountRelocate(panel, result, async selection => {
+        busy(button, true);
+        input.disabled = true;
+        try {
+          await api.libraryLocate(selection);
+          if (rev !== revision) return;
+          scans.delete(result.archive_id);
+          report.replaceChildren();
+          toast("已更新归档位置");
+          await load(offset);
+        } finally {
+          busy(button, false);
+          input.disabled = false;
+        }
+      });
+      input.oninput = () => panel.replaceChildren();
+    } catch (err) { feedback(panel, errorText(err), true); }
+    finally {
+      busy(button, false);
+      input.disabled = false;
+    }
+  };
+  list.onclick = async event => {
+    const button = event.target.closest("[data-repair]");
+    if (!button || button.disabled) return;
+    const panel = button.nextElementSibling;
+    feedback(panel, "正在核验主件和附件…");
+    busy(button, true);
+    try {
+      const plan = await api.libraryRepair({ archive_id: button.dataset.repair });
+      mountRepair(panel, plan, async ({ archive_id, plan_digest }) => {
+        busy(button, true);
+        try {
+          const receipt = await api.libraryRepair({ archive_id, plan_digest });
+          toast(`已创建补件任务 ${receipt.job_id}`);
+        } finally { busy(button, false); }
+      });
+    } catch (err) { feedback(panel, errorText(err), true); }
+    finally { busy(button, false); }
+  };
   $("form", root).onsubmit = e => {
     e.preventDefault();
     query = input.value.trim();
