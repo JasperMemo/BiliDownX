@@ -96,6 +96,21 @@ async def test_retry_guards(api, store):
     assert store.status(jid)["status"] == "cancelled"
 
 
+async def test_retry_wait_summary(api, store):
+    jid = store.submit({"inputs": ["AV1", "AV2"]})["job_id"]
+    for delay in (60, 30):
+        task = store.claim("worker")
+        store.tick(task, "downloading", progress=(10, 80, "yutto"))
+        store.finish(task, "retry_wait", Failure("NETWORK_TIMEOUT", retry_after_sec=delay))
+    path = f"/api/jobs/{jid}"
+    items = (await api.get(path)).json()["data"]["items"]
+    summary = (await api.get(path + "?detail=summary&limit=1")).json()["data"]
+    assert summary["status"] == "retry_wait"
+    assert summary["next_retry"] == min(i["next_retry"] for i in items) > time.time()
+    assert (summary["downloaded_bytes"], summary["estimated_bytes"]) == (20, 160)
+    assert (await api.post(path + "/retry_failed")).status_code == 409
+
+
 async def test_retry_mixed_terminal_job(api, store):
     jid = store.submit({"inputs": ["AV1", "AV2", "AV3"]})["job_id"]
     path = f"/api/jobs/{jid}"

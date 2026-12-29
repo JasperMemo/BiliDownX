@@ -307,8 +307,10 @@ def create_app(client=None, root=None):
         )
         return client.batch(manifest, key=body.idempotency_key, dry_run=body.dry_run)
 
-    def job_snapshot(job_id):
-        data = client.status(job_id)
+    def job_snapshot(job_id, *, detail="summary", cursor=0, limit=100):
+        data = client.status(job_id, detail=detail, cursor=cursor, limit=limit)
+        if detail != "summary":
+            return data
         # Aggregate over every input, including those beyond the SDK's item page.
         totals = client.store.one(
             """SELECT CASE WHEN min(coalesce(estimated_bytes, 0)) > 0
@@ -324,9 +326,7 @@ def create_app(client=None, root=None):
     def job(query=None, *, job_id):
         params = dict(query or {})
         require(params.keys() <= {"limit", "cursor", "detail"})
-        if params == {"detail": "summary"}:
-            return job_snapshot(job_id)
-        data = client.status(
+        data = job_snapshot(
             job_id,
             detail=params.get("detail", "items"),
             cursor=int(params.get("cursor", 0)),
@@ -392,7 +392,7 @@ def create_app(client=None, root=None):
             now = time.time()
             wait = max(min(risk["cooldown_until"] - now, 900), min(risk["probe_until"] - now, 45))
             if wait > 0:
-                raise Failure(risk["code"], "风控冷却中，请稍后手动重试", math.ceil(wait))
+                raise Failure(risk["code"] or "COOLDOWN", "风控冷却中，请稍后手动重试", math.ceil(wait))
             return client.control(job_id, "retry_failed") | {"affected": affected}
 
     def control(body, job_id, action):
