@@ -17,7 +17,17 @@ from PIL import Image, UnidentifiedImageError
 from kilidown.core.template import root_for, units, within
 from kilidown.domain import Failure, digest, require
 
-from .formats import convert_cover, danmaku_ass, parse_xml
+from .formats import MediaSource as MediaSource
+from .formats import MuxPlan as MuxPlan
+from .formats import (
+    convert_cover,
+    danmaku_ass,
+    parse_xml,
+)
+from .formats import inspect_media as inspect_media
+from .formats import mux_args as mux_args
+from .formats import mux_media as mux_media
+from .formats import plan_mux as plan_mux
 
 
 def atomic(path, content):

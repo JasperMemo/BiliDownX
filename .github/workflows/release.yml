@@ -1,0 +1,94 @@
+# Before first run, verify runner availability and pin every external action to a verified full commit SHA.
+name: Protected release
+"on":
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: github.ref_type == 'tag' && github.ref_protected && !github.event.deleted
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact version and source commit
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Expected vX.Y.Z'
+          }
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Source mismatch' }
+          python -B -I -c "import os, tomllib, sys
+          with open('pyproject.toml', 'rb') as project:
+              if 'v' + tomllib.load(project)['project']['version'] != os.environ['GITHUB_REF_NAME']:
+                  sys.exit('Version mismatch')"
+
+  package:
+    needs: source
+    uses: ./.github/workflows/package.yml
+
+  manifests:
+    needs: package
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: candidate-${{ github.sha }}-*
+          path: candidates
+      - name: Verify all three native candidates before signing
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $targets = @{'windows-x64'='zip'; 'macos-arm64'='dmg'; 'macos-x64'='dmg'}
+          if (@(Get-ChildItem candidates -Directory).Count -ne 3) { throw 'Expected three targets' }
+          foreach ($target in $targets.Keys) {
+            $dir = "candidates/candidate-$env:GITHUB_SHA-$target"
+            $file = "Kilidown-$version-$target.$($targets[$target])"
+            $path = Join-Path $dir $file
+            $manifest = Get-Content -Raw "$path.manifest.json" | ConvertFrom-Json
+            $hash = (Get-FileHash -Algorithm SHA256 $path).Hash
+            if ($manifest.target -cne $target -or $manifest.version -cne $version -or
+                $manifest.sha -cne $env:GITHUB_SHA -or $manifest.file -cne $file -or
+                $manifest.sha256 -ne $hash -or (Get-Content -Raw "$path.sha256").Trim() -ne $hash -or
+                $manifest.smoke -cne 'passed' -or !$manifest.tools -or !$manifest.licenses -or
+                !(Get-Content -Raw "$path.sbom.json" | ConvertFrom-Json)) {
+              throw "Invalid candidate $target"
+            }
+          }
+
+  sign:
+    needs: manifests
+    environment: signing
+    runs-on: macos-15
+    steps:
+      - name: Require protected signing service and notarization
+        shell: pwsh
+        run: |
+          throw 'R2 signing unavailable. Require Authenticode with timestamp, Developer ID and notarization.'
+      - name: Verify final signatures and rerun native smoke
+        shell: pwsh
+        run: |
+          throw 'Require verified signatures, recomputed SHA-256 and manual evidence bound to each final digest.'
+
+  publish:
+    needs: sign
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - name: Refuse published assets and conflicting drafts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh release view $env:GITHUB_REF_NAME --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -or !$release.isDraft) { throw 'Only an existing draft can be resumed' }
+          throw 'R2 publication disabled. Require matching draft asset digests and all three verified signatures. Never overwrite assets.'

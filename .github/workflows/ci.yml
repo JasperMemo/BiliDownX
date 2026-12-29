@@ -1,0 +1,112 @@
+# Before first run, verify runner availability and pin every external action to a verified full commit SHA.
+name: Native CI
+"on":
+  pull_request:
+  push:
+    branches: [main, 'integration/**']
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    name: ${{ matrix.target }} / ${{ matrix.target == 'windows-x64' && 'full pytest' || 'static and packaging contracts' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows-x64
+            runner: windows-2025
+            machine: AMD64
+          - target: macos-arm64
+            runner: macos-15
+            machine: arm64
+          - target: macos-x64
+            runner: macos-15-intel
+            machine: x86_64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check native runner and redirect temporary files
+        run: |
+          if ($IsWindows) {
+            $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($PWD.Path))
+            if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or $drive.Name -match '^C:' -or
+                $drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') {
+              throw 'Windows requires AMD64 and a fixed non-C NTFS workspace'
+            }
+          } elseif ((uname -m) -cne '${{ matrix.machine }}') {
+            throw 'Wrong native runner'
+          }
+          $root = Join-Path $PWD '.kilidown-tmp'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          foreach ($key in 'TEMP','TMP','TMPDIR','APPDATA','LOCALAPPDATA','XDG_CACHE_HOME') {
+            "$key=$root" >> $env:GITHUB_ENV
+          }
+          "UV_CACHE_DIR=$root/uv-cache" >> $env:GITHUB_ENV
+          "UV_PYTHON_INSTALL_DIR=$root/python" >> $env:GITHUB_ENV
+          "KILIDOWN_HOME=$root/state" >> $env:GITHUB_ENV
+          "RUFF_CACHE_DIR=$root/ruff" >> $env:GITHUB_ENV
+          "PYTHONDONTWRITEBYTECODE=1" >> $env:GITHUB_ENV
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.24"
+          enable-cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: uv python install 3.14.6 --no-bin
+      - run: uv lock --check
+      - run: uv sync --locked --python 3.14.6
+      - name: Verify native CPython
+        run: |
+          uv run --locked python -c "import platform, sys, sysconfig
+          if (platform.machine() != '${{ matrix.machine }}' or sys.maxsize <= 2**32
+              or sys.version_info[:3] != (3, 14, 6) or sysconfig.get_config_var('Py_GIL_DISABLED')):
+              sys.exit('Expected native 64-bit standard Python 3.14.6')"
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ruff format --check .
+      - name: Check tracked JavaScript
+        run: |
+          $files = git -c core.quotePath=false ls-files -- '*.js' '*.mjs' '*.cjs'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($file in $files) {
+            node --check "$PWD/$file"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Validate scripts/packaging/tools.lock.json for all native targets
+        run: uv run --locked python src/kilidown/adapters/downloaders/tools.py
+      - name: Exercise synthetic media policy before requiring a staged bundle
+        if: runner.os == 'Windows'
+        run: uv run --locked pytest -q tests/test_r0.py
+      - name: Require verified Windows media pair before full tests
+        if: runner.os == 'Windows'
+        run: |
+          $env:KILIDOWN_REQUIRE_BUNDLED = '1'
+          "KILIDOWN_REQUIRE_BUNDLED=1" >> $env:GITHUB_ENV
+          uv run --locked python -c "from kilidown.adapters.downloaders.tools import resolve_tools
+          if set(resolve_tools()) != {'ffmpeg', 'ffprobe'}: raise SystemExit('Incomplete pair')"
+      - if: runner.os == 'Windows'
+        run: uv run --locked pytest -q -ra
+      - if: runner.os == 'macOS'
+        run: uv run --locked pytest --noconftest -q tests/test_packaging_config.py
+
+  native-ready:
+    needs: checks
+    if: always()
+    runs-on: macos-15
+    steps:
+      - name: Block release until M5 enables full native tests on both Macs
+        run: |
+          echo "::error::macOS port incomplete. Native collection and smoke evidence required."
+          exit 1
