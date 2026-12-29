@@ -85,9 +85,10 @@
           </details>
           <div role="status" class="feedback"></div>
           <button type="button" id="stage" disabled>加入暂存篮</button>
+          <div class="output-summary" id="download-summary" role="status"></div>
           <div class="line submit">
             <button value="check"><span data-icon="check"></span>试跑校验</button>
-            <button value="go" class="primary grow" data-remote><span data-icon="download"></span>立即下载</button>
+            <button value="go" aria-describedby="download-summary" class="primary grow" data-remote><span data-icon="download"></span>立即下载</button>
           </div>
         </form>
       </div>
@@ -106,9 +107,10 @@
     </div>
     <div class="feedback" role="status"></div>
     <div id="basket-report"></div>
+    <div class="output-summary" id="basket-summary" role="status"></div>
     <div class="line wrap">
       <button id="basket-preview" data-remote disabled>预览全篮</button>
-      <button id="basket-submit" class="primary" data-remote disabled>提交全篮</button>
+      <button id="basket-submit" aria-describedby="basket-summary" class="primary" data-remote disabled>提交全篮</button>
     </div>
   </dialog>
   <dialog id="create" aria-labelledby="create-title">

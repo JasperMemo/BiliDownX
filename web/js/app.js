@@ -107,8 +107,11 @@ account.onclick = async () => {
   } catch (err) { toast(errorText(err)); }
   finally { busy(account, false); }
 };
+let presetRevision = 0;
 async function refreshPresets(name) {
+  const revision = ++presetRevision;
   const data = await api.request("/presets");
+  if (revision !== presetRevision) return;
   app.presets = data.presets;
   app.defaultPreset = data.default_preset_id;
   app.refreshOptions?.(name);

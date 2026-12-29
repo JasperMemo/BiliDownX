@@ -327,6 +327,13 @@ def test_tracks_explicit_plan_only():
         await node("#track-check").onclick();
         assert.deepEqual(calls,[{bvid:data.bvid,cid:42,engine:"yt_dlp",
           constraints:{codec:"AVC",height:1080,audio_codec:"AAC",audio_id:30280}}]);
+        let finish;
+        bindEncoding(panel,data,{tracksPlan:() => new Promise(resolve => finish = resolve)},download);
+        const pending = node("#track-check").onclick();
+        download.onchange();
+        finish({video:{codec:"HEVC"}});
+        await pending;
+        assert.equal(node("#track-result").textContent,"");
         """
     )
 
@@ -335,7 +342,7 @@ def test_inspect_stage_and_immediate_download_are_independent():
     javascript(
         DOM
         + """
-        import {workspace} from "./js/workspace.js";
+        import {workspace,bindEncoding} from "./js/workspace.js";
         import {presets} from "./js/model.js";
         const requests = [], changes = [];
         const api = {
@@ -357,16 +364,40 @@ def test_inspect_stage_and_immediate_download_are_independent():
         node("#result").insertAdjacentHTML = () => {};
         globalThis.setTimeout = () => 0;
         const shown = [];
-        workspace({api,presets,defaultPreset:"archive_1080p",show:name=>shown.push(name)});
+        const catalog = presets.map(p => ({...p,mode:"video",quality:80,container:"mp4",codec:"AVC"}));
+        workspace({api,presets:catalog,defaultPreset:"archive_1080p",show:name=>shown.push(name)});
         node("preset").value = "archive_1080p";
         node("engine").value = "yt_dlp";
         const input = "BV1xx411c7mD?p=3";
         node("#source").value = input;
         await node("#inspect").onsubmit(event);
+        download.oninput();
+        const video = node('[name="video"]');
+        video.value = "0";
+        video.options = video.selectedOptions = [{dataset:{codec:"HEVC"}}];
+        node('[name="support"]').parentElement = make();
+        node("details").insertAdjacentHTML = () => {};
+        const plans = [];
+        api.tracksPlan = async body => {
+          plans.push(body);
+          return {video:{codec:body.constraints.codec}};
+        };
+        bindEncoding(make(),{bvid:"BV1xx411c7mD",cid:42,
+          tracks:[{type:"video",codecs:"hev1"}]},api,download);
+        assert.equal(plans.length,0);
+        await node("#track-check").onclick();
+        assert.equal(plans.length,1);
+        assert.match(node("#track-result").textContent,/仅核验组合.*HEVC/);
+        const summary = node("#download-summary").textContent;
+        assert.match(summary,/archive_1080p.*yt-dlp.*1080P.*MP4.*AVC/);
+        assert.match(summary,/手选轨道仅用于检查/);
+        assert.doesNotMatch(summary,/HEVC/);
         assert.equal(changes.length,0);
         assert.equal(requests.length,1);
         await node("#stage").onclick();
         assert.equal(changes[0].action,"add");
+        assert.match(node("#basket-summary").textContent,/archive_1080p.*yt-dlp.*MP4.*AVC/);
+        assert.equal(changes[0].items[0].overrides.preset,"archive_1080p");
         assert.equal(changes[0].items[0].p,3);
         assert.equal(changes[0].items[0].ref,"BV1xx411c7mD");
         assert.equal(requests.length,1);
@@ -376,7 +407,47 @@ def test_inspect_stage_and_immediate_download_are_independent():
         assert.deepEqual(requests.map(r=>r.path),["/inspect","/jobs"]);
         assert.deepEqual(requests[1].body.inputs,[input]);
         assert.equal(requests[1].body.dry_run,false);
+        assert.equal(requests[1].body.preset,"archive_1080p");
+        assert.equal(requests[1].body.engine,"yt_dlp");
+        assert.doesNotMatch(JSON.stringify(requests[1].body),/HEVC|tracks|constraints/);
         assert.equal(changes.length,1);
         assert.deepEqual(shown,["jobs"]);
+        """
+    )
+
+
+def test_basket_summary_uses_effective_policies_and_invalidates_late_preview():
+    javascript(
+        DOM
+        + """
+        import {basketDrawer} from "./js/workspace.js";
+        const app = {defaultPreset:"default_video", presets:[
+          {preset_id:"default_video",engine:"yt_dlp",quality:80,container:"mp4"},
+          {preset_id:"music",mode:"audio_only",format:{audio_codec:"aac"},engine:"yutto"},
+        ]};
+        let finish;
+        const api = {
+          basket:async () => ({revision:3,defaults:{preset:"music"},selections:[
+            {ref:"av1",source:{kind:"single"},overrides:{preset:null,format:{audio_codec:"mp3"}}},
+            {ref:"av2",source:{kind:"single"},overrides:{preset:"default_video",engine:"yutto"}},
+            {ref:"av3",source:{kind:"single"},overrides:{preset:"default_video",engine:"yutto"}},
+          ]}),
+          basketPreview:() => new Promise(resolve => finish = resolve),
+          basketSubmit:() => assert.fail("stale preview"),
+        };
+        const stage = basketDrawer(api,assert.fail,app);
+        await node("#open-basket").onclick();
+        const summary = node("#basket-summary").textContent;
+        assert.match(summary,/1 条 · music · yutto · MP3 转码/);
+        assert.match(summary,/2 条 · default_video · yutto · 1080P · MP4 · 视频编码 自动/);
+        const pending = node("#basket-preview").onclick();
+        app.presets[0].container = "mkv";
+        stage.invalidatePreview();
+        finish({revision:3,plan_digest:"old",targets:[{ref:"av1"}],counts:{},unresolved:[]});
+        await pending;
+        assert.match(node("#basket-summary").textContent,/MKV/);
+        assert.equal(node("#basket-report").innerHTML,"");
+        assert.ok(node("#basket-submit").disabled);
+        await node("#basket-submit").onclick();
         """
     )
