@@ -1,7 +1,8 @@
 # Kilidown 阶段交接与续跑指南（Handoff）
 
-> **更新时间**：2026-12-29 18:06（分支：`JudgeZhao/refactor-bilidown`）  
-> **当前里程碑**：**G0 基线门禁 + P0 最小铁桶闭环已交付并通过离线自动化测试（43/43）及真实 B 站扫码登录与端到端 1080P HEVC + 5 项全附属资产线上实测**。
+> **更新时间**：2026-12-29 18:13（分支：`JudgeZhao/refactor-bilidown`）
+
+> **当前里程碑**　P0.5 指定增强项已完成，离线测试 55/55。P0 基线见 `40cdfdf`。真实扫码与 1080P HEVC 五项归档为上次验收记录，本轮没有使用真实账号。
 
 ---
 
@@ -25,7 +26,7 @@
 2. **线上真实端到端验证（测试账号 2）**：
    * 修复 `account.bilibili.com` 扫码白名单后，`uv run kilidown auth login --qr` 终端扫码登录成功，凭据加密落盘 DPAPI；
    * 实测 `uv run kilidown get BV1Q827zBE42 --preset archive_1080p --engine yutto --danmaku --watch --jsonl` 完整落盘 5 项校验资产：`media.mp4`（`1920×1080` HEVC+AAC）、`poster.jpg`、`danmaku.xml`、`metadata.json`、`media.nfo`，且非法字符 `|` 自动清洗、原大小写 BV 完整保留。
-3. **待用户抽空补验 1 项**：挑选一个 `inspect` 返回 `available_qualities` 含 `120` 的真 4K 片源，跑一次 `--preset archive_4k` 验收线上 4K（离线 4K 混流与 `ffprobe` 已通过；如遇 21:9 电影宽屏 4K `3840×16xx`，可在 `src/kilidown/adapters/downloaders/__init__.py` 的 `probe()` 中评估是否放宽短边 `2160` 判定）。
+3. **待用户抽空补验 1 项**：挑选一个 `inspect` 返回 `available_qualities` 含 `120` 的真 4K 片源，跑一次 `--preset archive_4k` 验收线上 4K。离线 4K 混流与宽屏校验见下一节。
 
 ---
 
@@ -33,11 +34,20 @@
 
 请先阅读 [docs/README.md](README.md) 与 [docs/06-implementation-roadmap.md](06-implementation-roadmap.md)，按顺序推进：
 
-### 下一棒 A：P0.5 增强增量（建议先做，低风险高体验）
-1. **弹幕与音频增强**：补充 XML → ASS 弹幕转换（支持 `xml`/`ass`/`both`），音频 `audio_podcast` 支持 MP3/FLAC 转码选项（严禁把有损源标称无损），封面可选 `jpg`/`webp` 转换；
-2. **自定义预设与模板增强**：支持用户新增/修改自定义预设、复杂日期/序号格式化与跨模板共享侧车复用；
-3. **4K 宽屏容忍与体验打磨**：检查 21:9 宽屏 4K（`3840×1600+`）的 `ffprobe` 判定策略，避免误拒合法宽屏 4K 片源；
-4. **注意**：用户已明确拍板 **不做浏览器 CDP 一键导入**，请勿重新引入。
+### P0.5 已交付并验证
+
+- `uv run pytest` 共 55 项通过（24.99 秒），`uv run ruff check src tests`、`uv run ruff format --check src tests`、`uv lock --check` 均通过。已实跑 FFmpeg 的 AAC→MP3/FLAC、Pillow 的 JPG/WebP、biliass 的 XML→ASS、宽屏 FFprobe 和本机 CLI/MCP 参数。网络和真实账号未参与本轮测试。
+- `--danmaku` 仍为 XML，可选 `none/xml/ass/both`，同一份 XML 仅请求一次。未能取得弹幕时记录分格式警告。封面用 `--cover jpg|webp|none`。追加格式优先使用通过哈希校验的同目录 XML 或已有封面。不同模板渲染到同一媒体、同一基础预设、同一目录时共享已有归档。目录不同则分别归档。
+- `audio_podcast` 默认保留 M4A/AAC。选 `--audio-format mp3|flac` 即显式选择转码，可加 `--audio-policy transcode`，不兼容的 copy 会被拒绝。优先用已归档 M4A 转码。FLAC 来源为有损 AAC，输出标签、探测记录与转换警告均标明来源，不代表恢复无损音源。
+- 4K 仍须具备可播放的 120 档，成品要求长边至少 3840、短边至少 1600。实测 3840×1600、3840×1650、3840×2160 通过，1920×1080、2560×1600、3840×1080 拒绝。
+- 本地自定义预设保存在 `KILIDOWN_HOME/presets.json`。用 `presets create|update|save` 编辑，内置预设只读，任务受理后配置冻结。指定 `--base` 会重置该预设的原设置。日期只接受 `%Y %y %m %d` 与安全分隔符，序号宽度最多 6。实际编码或高度变量在探测后渲染。MCP 维持 8 个工具、5 个资源入口和 2 个提示，允许传自定义 preset、assets 和 format，无预设写权限。
+- 本轮未实现 CDP、自动刷新、外部 Cookie 导入或通用跨目录整理。在线 4K 仍待有权限的片源核验。所有脚本在工作区根目录运行。
+
+```powershell
+uv run kilidown presets create wide --base archive_4k --danmaku both --cover webp --naming-template '{pubdate:%Y-%m}/{p_index:03d}_{title}' --json
+uv run kilidown presets update wide --cover jpg --json
+uv run kilidown get BV1Q827zBE42 --preset audio_podcast --audio-format flac --audio-policy transcode --dry-run --json
+```
 
 ### 下一棒 B：Phase 1 大规模结构化批量下载
 1. **集合展开（`DiscoveryProvider` 批量解析）**：支持多 P 课程（`parts` 范围筛选）、合集（`ugc_season`）、系列（`series`）、收藏夹、UP 主主页、稍后再看的分页限流展开；

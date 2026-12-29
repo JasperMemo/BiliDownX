@@ -14,19 +14,11 @@ import pywintypes
 
 from kilidown.adapters.auth import Vault, identity
 from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
+from kilidown.core.presets import snapshot
 from kilidown.core.spawner import ensure_worker, managed
-from kilidown.core.template import home, render, root_for, within
-from kilidown.domain import TERMINAL, Failure, Media, normalize, require
-from kilidown.schemas import DEFAULT_TEMPLATE, PRESETS, Request
-
-
-def presets():
-    return {
-        "default_preset_id": "archive_1080p",
-        "presets": [
-            {"preset_id": k, **v, "naming_template": DEFAULT_TEMPLATE} for k, v in PRESETS.items()
-        ],
-    }
+from kilidown.core.template import home, root_for, within
+from kilidown.domain import TERMINAL, Failure, normalize, require
+from kilidown.schemas import Request
 
 
 def doctor():
@@ -163,20 +155,15 @@ class Client:
 
     def request(self, request: Request, dry_run=False):
         request.checked()
-        root = root_for(request.root_id)
-        sample = Media("BV1xx411c7mD", 1, 1, "Example", "Uploader", "2026-01-01", 1)
-        render(root, request.naming_template, sample, request.preset)
-        spec = request.model_dump(exclude={"idempotency_key"}) | {
-            "root": str(root),
-            "profile": dict(PRESETS[request.preset]),
-        }
+        spec = snapshot(request)
         if dry_run:
             return {
                 "status": "dry_run",
                 "inputs": request.inputs,
                 "preset": request.preset,
-                "root_id": request.root_id,
-                "naming_template": request.naming_template,
+                "root_id": spec["root_id"],
+                "naming_template": spec["naming_template"],
+                "effective": {key: spec[key] for key in ("assets", "format", "engine", "base")},
                 "preview": "Unresolved until inspection",
             }
         job = self.store.submit(spec, request.idempotency_key, self.vault.session()["generation"])

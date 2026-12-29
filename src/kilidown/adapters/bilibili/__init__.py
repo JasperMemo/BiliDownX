@@ -217,6 +217,10 @@ class Bili:
             datetime.fromtimestamp(info["pubdate"], timezone(timedelta(hours=8))).date().isoformat(),
             int(p.get("duration", info.get("duration", 0))),
             info.get("pic", ""),
+            str(info["owner"].get("mid", "")),
+            p.get("part", ""),
+            (info.get("ugc_season") or {}).get("title", ""),
+            info.get("tname", ""),
         )
 
     def formats(self, media):

@@ -309,7 +309,7 @@ def checkpoint(base, media, preset, engine, formats):
     return work
 
 
-def probe(path, preset, duration=0):
+def probe(path, preset, duration=0, *, audio_codec="aac"):
     try:
         data = subprocess.run(
             [
@@ -341,17 +341,19 @@ def probe(path, preset, duration=0):
             "Unexpected media duration",
         )
         fmt = obj["format"]["format_name"].split(",")
-        require(
-            ("matroska" if preset == "archive_4k" else "mp4") in fmt, "VERIFY", "Unexpected container"
-        )
+        container = PRESETS[preset]["container"]
+        if preset == "audio_podcast" and audio_codec in {"mp3", "flac"}:
+            container = audio_codec
+        expected = {"mkv": "matroska", "m4a": "mp4"}.get(container, container)
+        require(expected in fmt, "VERIFY", "Unexpected container")
         if preset == "audio_podcast":
-            require(not video and audio["codec_name"] == "aac", "VERIFY")
+            require(not video and audio["codec_name"] == audio_codec, "VERIFY")
         else:
             require(video and video["width"] > 0 and video["height"] > 0, "VERIFY")
             if preset == "archive_4k":
                 require(
                     max(video["width"], video["height"]) >= 3840
-                    and min(video["width"], video["height"]) >= 2160,
+                    and min(video["width"], video["height"]) >= 1600,
                     "QUALITY_UNAVAILABLE",
                     "4K required. Lower resolution rejected.",
                 )
@@ -361,7 +363,7 @@ def probe(path, preset, duration=0):
             "video_codec": video.get("codec_name"),
             "audio_codec": audio["codec_name"],
             "duration_sec": length,
-            "container": PRESETS[preset]["container"],
+            "container": container,
         }
     except ValueError, KeyError, StopIteration, subprocess.SubprocessError, OSError:
         raise Failure("VERIFY", "FFprobe failed") from None

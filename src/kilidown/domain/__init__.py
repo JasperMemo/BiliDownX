@@ -130,6 +130,10 @@ class Media:
     pubdate: str
     duration_sec: int
     cover: str = ""
+    uploader_mid: str = ""
+    p_title: str = ""
+    collection: str = ""
+    category: str = ""
 
     @property
     def url(self):

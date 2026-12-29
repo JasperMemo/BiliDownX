@@ -11,9 +11,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import Field, ValidationError
 
-from kilidown.core.client import Client, presets
+from kilidown.core.client import Client
+from kilidown.core.presets import presets
 from kilidown.domain import TERMINAL, Failure, require
-from kilidown.schemas import DEFAULT_TEMPLATE, Action, Assets, Engine, Preset, Request, Result
+from kilidown.schemas import Action, Assets, Engine, FormatOverride, Preset, Request, Result
 
 Response = Annotated[CallToolResult, Result]
 Single = Annotated[str, Field(min_length=1, max_length=2048)]
@@ -104,10 +105,11 @@ def build(client=None):
         input: Single,
         ctx: Context,
         preset: Preset = "archive_1080p",
-        engine: Engine = "yutto",
+        engine: Engine | None = None,
+        format: FormatOverride | None = None,
         assets: Assets | None = None,
-        root_id: str = "default",
-        naming_template: str = DEFAULT_TEMPLATE,
+        root_id: str | None = None,
+        naming_template: str | None = None,
         idempotency_key: str | None = None,
         dry_run: bool = False,
         wait_timeout_sec: Wait = 0,
@@ -122,6 +124,7 @@ def build(client=None):
                     preset=preset,
                     engine=engine,
                     assets=assets or Assets(),
+                    format=format or FormatOverride(),
                     root_id=root_id,
                     naming_template=naming_template,
                     idempotency_key=idempotency_key,
@@ -152,10 +155,11 @@ def build(client=None):
     async def submit_batch_download(
         inputs: Batch,
         preset: Preset = "archive_1080p",
-        engine: Engine = "yutto",
+        engine: Engine | None = None,
+        format: FormatOverride | None = None,
         assets: Assets | None = None,
-        root_id: str = "default",
-        naming_template: str = DEFAULT_TEMPLATE,
+        root_id: str | None = None,
+        naming_template: str | None = None,
         idempotency_key: str | None = None,
         dry_run: bool = False,
     ) -> Response:
@@ -167,6 +171,7 @@ def build(client=None):
                     preset=preset,
                     engine=engine,
                     assets=assets or Assets(),
+                    format=format or FormatOverride(),
                     root_id=root_id,
                     naming_template=naming_template,
                     idempotency_key=idempotency_key,

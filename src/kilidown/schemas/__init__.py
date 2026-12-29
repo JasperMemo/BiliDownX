@@ -1,10 +1,11 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from kilidown.domain import normalize, require
+from kilidown.domain import normalize
 
-Preset = Literal["archive_1080p", "archive_4k", "audio_podcast", "ai_transcript"]
+Builtin = Literal["archive_1080p", "archive_4k", "audio_podcast", "ai_transcript"]
+Preset = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,47}$")]
 Engine = Literal["yutto", "yt_dlp"]
 Action = Literal["pause", "resume", "cancel", "retry_failed"]
 DEFAULT_TEMPLATE = "{uploader}/{year}/{pubdate}_{title}"
@@ -21,25 +22,49 @@ class DTO(BaseModel):
 
 
 class Assets(DTO):
-    cover: bool = True
-    subtitles: bool = True
-    danmaku: bool = False
+    cover: Literal["none", "jpg", "webp"] | bool = "jpg"
+    subtitles: Literal["none", "srt"] | bool = True
+    danmaku: Literal["none", "xml", "ass", "both"] | bool = "none"
     metadata_json: bool = True
     nfo: bool = True
 
+    def effective(self):
+        values = self.model_dump()
+        for key, default in (("cover", "jpg"), ("danmaku", "xml"), ("subtitles", "srt")):
+            if isinstance(values[key], bool):
+                values[key] = default if values[key] else "none"
+        return values
 
-class Request(DTO):
-    inputs: list[str] = Field(min_length=1, max_length=10)
-    preset: Preset = "archive_1080p"
+
+class FormatOverride(DTO):
+    audio_codec: Literal["aac", "mp3", "flac"] | None = None
+    audio_policy: Literal["copy", "transcode"] | None = None
+
+
+class PresetConfig(DTO):
+    base: Builtin = "archive_1080p"
     engine: Engine = "yutto"
     root_id: str = Field(default="default", pattern=r"^[\w-]{1,48}$")
     naming_template: str = Field(default=DEFAULT_TEMPLATE, min_length=1, max_length=180)
     assets: Assets = Field(default_factory=Assets)
+    format: FormatOverride = Field(default_factory=FormatOverride)
+
+
+class Overrides(DTO):
+    engine: Engine | None = None
+    root_id: str | None = None
+    naming_template: str | None = None
+    assets: Assets = Field(default_factory=Assets)
+    format: FormatOverride = Field(default_factory=FormatOverride)
+
+
+class Request(Overrides):
+    inputs: list[str] = Field(min_length=1, max_length=10)
+    preset: Preset = "archive_1080p"
     idempotency_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
 
     def checked(self):
         self.inputs = [normalize(v) for v in self.inputs]
-        require(self.preset != "ai_transcript" or self.assets.subtitles)
         return self
 
 
@@ -88,6 +113,7 @@ class Result(DTO):
     inputs: list[str] | None = None
     naming_template: str | None = None
     preview: str | None = None
+    effective: dict[str, Any] | None = None
     canonical_url: str | None = None
     p_index: int | None = None
     duration_sec: int | None = None

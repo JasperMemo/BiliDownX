@@ -12,7 +12,44 @@ from kilidown.adapters.storage.sqlite_store import Store, uid
 from kilidown.core.spawner import FileLock
 from kilidown.core.template import render, root_for, within
 from kilidown.domain import Failure, digest, require
-from kilidown.schemas import PRESETS
+from kilidown.schemas import PRESETS, Assets
+
+
+def requested_formats(assets):
+    wanted = set()
+    for key, kind in (("cover", "cover"), ("subtitles", "subtitle"), ("danmaku", "danmaku")):
+        fmt = assets[key]
+        if fmt == "both":
+            wanted.update({(kind, "xml"), (kind, "ass")})
+        elif fmt != "none":
+            wanted.add((kind, fmt))
+    if assets["metadata_json"]:
+        wanted.add(("metadata_json", "json"))
+    if assets["nfo"]:
+        wanted.add(("nfo", "nfo"))
+    return wanted
+
+
+def destination(store, root, media, spec, base, work_key):
+    """Keep existing IDs stable and reuse equivalent templates targeting the same physical archive."""
+    archive_id = digest(["archive", work_key])
+
+    def path(probe):
+        return render(root, spec["naming_template"], media, spec["preset"], base=base, probe=probe)
+
+    rows = store.rows(
+        "SELECT * FROM downloaded_assets WHERE bvid=? AND cid=? AND root_id=?",
+        (media.bvid, media.cid, spec["root_id"]),
+    )
+    for a in rows:
+        if a["archive_id"] == archive_id:
+            return archive_id, within(root, Path(a["abs_path"]).parent), True
+    default = path({})
+    for a in rows:
+        current = Path(a["abs_path"]).parent
+        if current == path(json.loads(a["probe"])):
+            return a["archive_id"], within(root, current), True
+    return archive_id, default, False
 
 
 class Worker:
@@ -71,32 +108,42 @@ class Worker:
         media = client.resolve(t["source"])
         root = root_for(spec["root_id"])
         require(str(root) == spec["root"], "PATH_INVALID", "Authorized root changed")
-        preset = spec["preset"]
+        from kilidown.adapters.postprocess.formats import transcode_audio
+
+        preset = spec.get("base", spec["preset"])
         profile = spec["profile"]
         require(profile == PRESETS[preset], "CONFLICT", "Preset changed since submission")
-        directory = render(root, spec["naming_template"], media, preset)
-        work_key = digest([media.bvid, media.cid, preset, profile, str(root), spec["naming_template"]])
-        archive_id = digest(["archive", work_key])
+        template = spec["naming_template"]
+        # Preserve P0 keys while separating aliases/encodings used in the physical path.
+        identity = [media.bvid, media.cid, preset, profile, str(root), template]
+        if "{preset}" in template and spec["preset"] != preset:
+            identity.append(spec["preset"])
+        if "{codec}" in template and preset == "audio_podcast":
+            identity.append(spec.get("format", {}).get("audio_codec", "aac"))
+        work_key = digest(identity)
+        archive_id, directory, known = destination(self.store, root, media, spec, preset, work_key)
         self.store.resolved(t, work_key, archive_id, metadata(media))
-        wanted = {("subtitle" if k == "subtitles" else k) for k, v in spec["assets"].items() if v}
+        assets = Assets.model_validate(spec["assets"]).effective()
+        wanted = requested_formats(assets)
         main = {"video": "video", "audio_only": "audio", "assets_only": None}[profile["mode"]]
-        if main:
-            wanted.add(main)
+        codec = spec.get("format", {}).get("audio_codec", "aac")
+        ext = profile["container"] if codec == "aac" else codec
         prior = self.store.rows("SELECT * FROM downloaded_assets WHERE archive_id=?", (archive_id,))
-        if prior:
-            directory = within(root, Path(prior[0]["abs_path"]).parent)
-        existing = {a["kind"] for a in prior if verified(a)}
-        missing = wanted - existing
-        if not missing:
+        existing = {(a["kind"], a["format"]): a for a in prior if verified(a)}
+        missing = wanted - existing.keys()
+        need_media = main and (main, ext) not in existing
+        if not missing and not need_media:
             self.store.finish(t, "skipped")
             return
+        dimensions = json.loads(existing.get(("video", ext), {}).get("probe", "{}"))
         work = within(root, root / ".kilidown-tmp" / work_key[:24])
         work.mkdir(parents=True, exist_ok=True)
         space(work)
         files = []
-        if main and main in missing:
+        local_audio = existing.get(("audio", "m4a")) if main == "audio" else None
+        if need_media and not local_audio:
             require(
-                not within(root, directory / ("media." + profile["container"])).exists(),
+                not within(root, directory / ("media." + ext)).exists(),
                 "ALREADY_EXISTS",
                 "Target exists but is unknown or changed. Verify the library first.",
             )
@@ -133,12 +180,36 @@ class Worker:
                 media, stage_dir, preset, auth["cookies"], tick
             )
             tick("verifying")
-            files.append((main, "", output, probe(output, preset, media.duration_sec)))
+        transient_audio = None
+        if need_media:
+            if local_audio:
+                output = within(root, Path(local_audio["abs_path"]))
+            if codec in ("mp3", "flac"):
+                if not local_audio:
+                    transient_audio = output
+                output, dimensions = transcode_audio(
+                    output, work, codec, media.duration_sec, self.store, tick
+                )
+            else:
+                dimensions = probe(output, preset, media.duration_sec)
+            if not known:
+                directory = render(
+                    root, spec["naming_template"], media, spec["preset"], base=preset, probe=dimensions
+                )
+            files.append((main, "", output, dimensions))
         sides, warnings = Sidecars(client, tick).produce(
-            media, work, spec["assets"], missing - {"video", "audio"}
+            media, work, assets, missing, existing=existing, dimensions=dimensions
         )
+        if need_media and codec == "flac":
+            warnings.append(
+                {
+                    "kind": "audio",
+                    "code": "SOURCE_LOSSY_AAC",
+                    "message": "FLAC was transcoded from lossy AAC.",
+                }
+            )
         files.extend(sides)
-        if preset == "ai_transcript" and "subtitle" not in existing:
+        if preset == "ai_transcript" and ("subtitle", "srt") not in existing:
             require(any(k == "subtitle" for k, *_ in files), "ASSET_UNAVAILABLE", "No usable subtitles")
         if not files:
             require(existing, "ASSET_UNAVAILABLE")
@@ -153,6 +224,12 @@ class Worker:
         tick("validated")
         self.store.publish(t, "publishing", plan)
         commit(self.store, t, plan)
+        if transient_audio:
+            # Publication is final. An occupied temporary file cannot invalidate the archive.
+            try:
+                within(work, transient_audio).unlink(missing_ok=True)
+            except Failure, OSError:
+                pass
 
     def process(self, t):
         stop = threading.Event()

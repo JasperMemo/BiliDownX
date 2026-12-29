@@ -3,6 +3,7 @@ import re
 import stat
 import string
 import tomllib
+from datetime import date
 from pathlib import Path
 
 import win32con
@@ -81,7 +82,30 @@ def clean(value):
     return "_" + s if re.fullmatch(DEVICE, s) else s
 
 
-def render(root, template, media: Media, preset):
+def _segment(part, fields, media):
+    pieces = []
+    for literal, key, fmt, conv in string.Formatter().parse(part):
+        pieces.append(literal)
+        if key is None:
+            continue
+        require(key in fields and not conv, "PATH_INVALID")
+        if not fmt:
+            text = fields[key]
+        elif key == "pubdate":
+            require(re.fullmatch(r"(?:%[Yymd]|[-_. ]){1,24}", fmt), "PATH_INVALID")
+            text = date.fromisoformat(media.pubdate).strftime(fmt)
+        elif key == "p_index":
+            require(re.fullmatch(r"0?[1-6]d", fmt), "PATH_INVALID")
+            text = format(media.p_index, fmt)
+        else:
+            raise Failure("PATH_INVALID")
+        pieces.append(clean(text))
+    return "".join(pieces)
+
+
+def render(root, template, media: Media, preset, *, probe=None, base=None):
+    probe = probe or {}
+
     fields = {
         "title": media.title,
         "uploader": media.uploader,
@@ -91,24 +115,26 @@ def render(root, template, media: Media, preset):
         "cid": media.cid,
         "p_index": f"{media.p_index:02}",
         "preset": preset,
+        "uploader_mid": media.uploader_mid,
+        "p_title": media.p_title,
+        "category": media.category,
+        "collection": media.collection,
+        "quality": f"{probe['height']}p" if probe.get("height") else "unknown",
+        "codec": probe.get("video_codec") or probe.get("audio_codec") or "unknown",
     }
     parts = template.split("/")
     require(1 <= len(parts) <= 6, "PATH_INVALID")
     out = root
-    identity = f"_[{media.bvid}]_P{media.p_index:02}_{media.cid}_{preset}"
+    identity = f"_[{media.bvid}]_P{media.p_index:02}_{media.cid}_{base or preset}"
     for i, part in enumerate(parts):
-        require(
-            part and part == part.rstrip(". ") and not re.search(BAD, part) and part != ".kilidown-tmp",
-            "PATH_INVALID",
-        )
+        require(part and part == part.rstrip(". "), "PATH_INVALID")
         try:
-            for literal, key, fmt, conv in string.Formatter().parse(part):
-                require(key is None or (key in fields and not fmt and not conv), "PATH_INVALID")
-            text = part.format_map({k: clean(v) for k, v in fields.items()})
+            text = _segment(part, fields, media)
         except KeyError, ValueError, IndexError:
             raise Failure("PATH_INVALID") from None
         require(
             text
+            and not re.search(BAD, text)
             and text == text.rstrip(" .")
             and not re.fullmatch(DEVICE, text)
             and text.lower() != ".kilidown-tmp",

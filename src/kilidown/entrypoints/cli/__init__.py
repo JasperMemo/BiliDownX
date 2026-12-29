@@ -9,9 +9,10 @@ import time
 from pydantic import ValidationError
 
 from kilidown.adapters.auth import login, secure_logs
-from kilidown.core.client import Client, doctor, presets
+from kilidown.core.client import Client, doctor
+from kilidown.core.presets import describe, get_preset, presets, save_preset
 from kilidown.domain import EXIT, TERMINAL, Failure, require
-from kilidown.schemas import DEFAULT_TEMPLATE, PRESETS, Assets, Request, Result
+from kilidown.schemas import PRESETS, Overrides, Request, Result
 
 
 class Parser(argparse.ArgumentParser):
@@ -31,7 +32,7 @@ def parse(args):
         "jobs": "list status watch pause resume cancel retry",
         "batch": "submit",
         "library": "list show verify",
-        "presets": "list show render-path",
+        "presets": "list show render-path save create update",
         "worker": "run",
         "mcp": "serve",
     }.items():
@@ -67,11 +68,18 @@ def parse(args):
                     sub.add_argument("--limit", type=int, default=20)
                     sub.add_argument("--cursor", type=int, default=0)
             if name == "presets" and op != "list":
-                sub.add_argument("preset", choices=PRESETS)
+                sub.add_argument("preset")
+                if op in ("save", "create", "update"):
+                    sub.add_argument(
+                        "--base",
+                        choices=PRESETS,
+                        help="Select the built-in base and reset prior settings",
+                    )
+                    config_options(sub)
                 if op == "render-path":
                     sub.add_argument("input")
-                    sub.add_argument("--root-id", default="default")
-                    sub.add_argument("--naming-template", default=DEFAULT_TEMPLATE)
+                    sub.add_argument("--root-id")
+                    sub.add_argument("--naming-template")
             if name == "worker":
                 sub.add_argument("--idle-exit-sec", type=int, default=30)
     inspect = top.add_parser("inspect")
@@ -83,16 +91,45 @@ def parse(args):
     return p.parse_args(args)
 
 
+def config_options(p):
+    p.add_argument("--engine", choices=["yutto", "yt_dlp", "yt-dlp"])
+    p.add_argument("--root-id")
+    p.add_argument("--naming-template")
+    p.add_argument(
+        "--danmaku", "--danmaku-format", nargs="?", const="xml", choices=["none", "xml", "ass", "both"]
+    )
+    cover = p.add_mutually_exclusive_group()
+    cover.add_argument("--cover", "--cover-format", choices=["jpg", "webp", "none"])
+    cover.add_argument("--no-cover", dest="cover", action="store_const", const="none")
+    for kind in ("subtitles", "metadata-json", "nfo"):
+        p.add_argument("--" + kind, action=argparse.BooleanOptionalAction)
+    p.add_argument("--audio-format", "--audio-codec", choices=["aac", "m4a", "mp3", "flac"])
+    p.add_argument("--audio-policy", choices=["copy", "transcode"])
+
+
+def overrides(a):
+    assets = {
+        k: getattr(a, k)
+        for k in ("cover", "subtitles", "metadata_json", "nfo", "danmaku")
+        if getattr(a, k) is not None
+    }
+    return Overrides(
+        engine=a.engine.replace("-", "_") if a.engine else None,
+        root_id=a.root_id,
+        naming_template=a.naming_template,
+        assets=assets,
+        format={
+            "audio_codec": "aac" if a.audio_format == "m4a" else a.audio_format,
+            "audio_policy": a.audio_policy,
+        },
+    )
+
+
 def options(p):
-    p.add_argument("--preset", choices=PRESETS, default="archive_1080p")
-    p.add_argument("--engine", choices=["yutto", "yt_dlp", "yt-dlp"], default="yutto")
-    p.add_argument("--root-id", default="default")
-    p.add_argument("--naming-template", default=DEFAULT_TEMPLATE)
+    p.add_argument("--preset", default="archive_1080p")
+    config_options(p)
     p.add_argument("--idempotency-key")
     p.add_argument("--dry-run", action="store_true")
-    p.add_argument("--danmaku", action="store_true")
-    for kind in ("subtitles", "cover", "nfo", "metadata-json"):
-        p.add_argument("--no-" + kind, action="store_true")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--watch", action="store_true")
     mode.add_argument("--wait", type=int, default=0, metavar="SECONDS")
@@ -151,17 +188,24 @@ def dispatch(a, stream, start):
         require(0 <= a.idle_exit_sec <= 3600)
         return {"started": Worker().run(a.idle_exit_sec)}
     if cmd == "presets" and op != "render-path":
-        return (
-            presets()
-            if op == "list"
-            else next(p for p in presets()["presets"] if p["preset_id"] == a.preset)
-        )
+        if op == "list":
+            return presets()
+        if op == "show":
+            return describe(a.preset, get_preset(a.preset))
+        return save_preset(a.preset, a.base, overrides(a), op)
     client = Client()
     if cmd == "presets":
         from kilidown.core.template import render, root_for
 
+        cfg = get_preset(a.preset)
         m = client.remote().resolve(a.input)
-        return {"path": str(render(root_for(a.root_id), a.naming_template, m, a.preset))}
+        template = a.naming_template or cfg.naming_template
+        return {
+            "path": str(
+                render(root_for(a.root_id or cfg.root_id), template, m, a.preset, base=cfg.base)
+            ),
+            "estimated": any(key in template for key in ("{quality}", "{codec}")),
+        }
     if cmd == "auth":
         if op == "status":
             return client.auth_status(a.verify)
@@ -185,17 +229,8 @@ def dispatch(a, stream, start):
         request = Request(
             inputs=values,
             preset=a.preset,
-            engine=a.engine.replace("-", "_"),
-            root_id=a.root_id,
-            naming_template=a.naming_template,
             idempotency_key=a.idempotency_key,
-            assets=Assets(
-                cover=not a.no_cover,
-                subtitles=not a.no_subtitles,
-                nfo=not a.no_nfo,
-                metadata_json=not a.no_metadata_json,
-                danmaku=a.danmaku,
-            ),
+            **overrides(a).model_dump(exclude_unset=True, exclude_none=True),
         )
         j = client.request(request, a.dry_run)
         if a.dry_run or not (a.wait or a.watch or stream) or j["worker_state"] == "needs_resume":

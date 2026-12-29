@@ -1,7 +1,6 @@
 """Sidecars are derived independently of the media engine."""
 
 import hashlib
-import io
 import json
 import os
 import re
@@ -17,6 +16,8 @@ from PIL import Image, UnidentifiedImageError
 
 from kilidown.core.template import root_for, units, within
 from kilidown.domain import Failure, digest, require
+
+from .formats import convert_cover, danmaku_ass, parse_xml
 
 
 def atomic(path, content):
@@ -82,15 +83,27 @@ class Sidecars:
         self.client = client
         self.tick = tick
 
-    def produce(self, media, work, assets, missing):
+    def produce(self, media, work, assets, missing, *, existing=None, dimensions=None):
         files, warnings = [], []
+        existing = existing or {}
+        raw_xml = None
+        xml_failure = None
+
+        def local(kind, formats):
+            for fmt in formats:
+                if source := existing.get((kind, fmt)):
+                    p = within(root_for(source["root_id"]), Path(source["abs_path"]))
+                    require(p.stat().st_size <= 32 * 1024**2, "VERIFY")
+                    return p.read_bytes()
+            return None
 
         def put(kind, ext, content, lang=""):
             path = within(work, work / (kind + ("-" + lang if lang else "") + "." + ext))
             require(content, "ASSET_UNAVAILABLE")
             files.append((kind, lang, atomic(path, content), {}))
 
-        for kind in sorted(missing):
+        # XML is fetched once, archived independently, then used to derive ASS.
+        for kind, ext in sorted(missing, key=lambda x: (x[0], x[1] == "ass")):
             self.tick("assets")
             try:
                 if kind == "metadata_json":
@@ -111,19 +124,22 @@ class Sidecars:
                     fromstring(data)
                     put(kind, "nfo", data)
                 elif kind == "cover":
-                    require(media.cover, "ASSET_UNAVAILABLE")
-                    raw = self.client.request(media.cover, binary=True)
-                    with Image.open(io.BytesIO(raw)) as im:
-                        require(im.width * im.height < 40000000, "VERIFY")
-                        buf = io.BytesIO()
-                        im.convert("RGB").save(buf, "JPEG", quality=92)
-                        put(kind, "jpg", buf.getvalue())
+                    raw = local(kind, ("jpg", "webp"))
+                    if raw is None:
+                        require(media.cover, "ASSET_UNAVAILABLE")
+                        raw = self.client.request(media.cover, binary=True)
+                    put(kind, ext, convert_cover(raw, ext))
                 elif kind == "danmaku":
-                    raw = self.client.request(
-                        f"https://comment.bilibili.com/{media.cid}.xml", binary=True
-                    )
-                    require(fromstring(raw).tag == "i", "VERIFY")
-                    put(kind, "xml", raw)
+                    if xml_failure:
+                        raise xml_failure
+                    if raw_xml is None:
+                        raw_xml = local(kind, ("xml",))
+                        if raw_xml is None:
+                            raw_xml = self.client.request(
+                                f"https://comment.bilibili.com/{media.cid}.xml", binary=True
+                            )
+                    parsed = parse_xml(raw_xml)
+                    put(kind, ext, raw_xml if ext == "xml" else danmaku_ass(parsed, dimensions or {}))
                 elif kind == "subtitle":
                     tracks = self.client.languages(media)
                     require(tracks, "ASSET_UNAVAILABLE", "No subtitle track")
@@ -140,6 +156,8 @@ class Sidecars:
                     payload = self.client.request(track["subtitle_url"])
                     put(kind, "srt", srt(payload["body"]), lang)
             except Failure as e:
+                if kind == "danmaku" and raw_xml is None:
+                    xml_failure = e
                 if e.retry_after_sec or e.code in {
                     "CANCELLED",
                     "CONFLICT",
@@ -147,7 +165,7 @@ class Sidecars:
                     "AUTH_EXPIRED",
                 }:
                     raise
-                warnings.append({"kind": kind, "code": "ERR_" + e.code})
+                warnings.append({"kind": kind, "format": ext, "code": "ERR_" + e.code})
             except (
                 ValueError,
                 KeyError,
@@ -158,7 +176,7 @@ class Sidecars:
                 UnidentifiedImageError,
                 Image.DecompressionBombError,
             ):
-                warnings.append({"kind": kind, "code": "ERR_VERIFY"})
+                warnings.append({"kind": kind, "format": ext, "code": "ERR_VERIFY"})
         return files, warnings
 
 
