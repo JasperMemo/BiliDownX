@@ -6,10 +6,12 @@ import re
 import secrets
 import sqlite3
 import threading
+from importlib.metadata import version
 from pathlib import Path
+from typing import Literal
 
 import segno
-from pydantic import ValidationError
+from pydantic import AliasChoices, Field, StrictBool, ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -20,11 +22,13 @@ from starlette.routing import Route
 
 from kilidown.adapters.auth import QRLogin
 from kilidown.adapters.bilibili import Bili
-from kilidown.core.batch import MAX_FILE, Manifest
+from kilidown.adapters.downloaders import binary
+from kilidown.core.batch import MAX_FILE, MAX_ITEMS, Manifest, Selection, parse_manifest, source
 from kilidown.core.client import Client
 from kilidown.core.presets import describe, get_preset, presets, save_preset
-from kilidown.core.template import configured_roots, within, workspace
-from kilidown.domain import TERMINAL, Failure, require
+from kilidown.core.spawner import FileLock
+from kilidown.core.template import configured_roots, home, within, workspace
+from kilidown.domain import TERMINAL, Failure, State, require
 from kilidown.schemas import DTO, Builtin, Overrides, Preset, Request, RequestKey
 
 HOST = "127.0.0.1"
@@ -42,17 +46,26 @@ class Verification(DTO):
 
 
 class Batch(DTO):
-    manifest: Manifest
+    manifest: Manifest | None = None
+    format: Literal["json", "jsonl", "yaml", "yml"] | None = None
+    content: str | None = None
     idempotency_key: RequestKey | None = None
 
 
+class Job(Request, Selection):
+    dry_run: StrictBool = False
+    max_items: int | None = Field(default=None, ge=1, le=MAX_ITEMS, strict=True)
+    audio_format: Literal["m4a", "mp3", "flac"] | None = None
+    audio_policy: Literal["copy", "transcode"] | None = None
+
+
 class SavePreset(Overrides):
-    preset_id: Preset
+    preset_id: Preset = Field(validation_alias=AliasChoices("name", "preset_id"))
     base: Builtin | None = None
 
 
 class Poll(DTO):
-    session_id: str
+    session_id: str = Field(validation_alias=AliasChoices("qrcode_key", "session_id"))
 
 
 class Login:
@@ -67,9 +80,12 @@ class Login:
         with self.lock:
             self.session = QRLogin(self.client.vault, Bili(self.client.store))
             self.session_id = secrets.token_urlsafe(24)
+            qr = segno.make(self.session.url)
             return {
                 "session_id": self.session_id,
-                "qr_data_url": segno.make(self.session.url).png_data_uri(scale=6),
+                "qrcode_key": self.session_id,
+                "svg": qr.svg_inline(scale=6, light="white"),
+                "qr_data_url": qr.png_data_uri(scale=6),
                 "expires_in": 180,
             }
 
@@ -79,7 +95,12 @@ class Login:
             result = self.session.poll()
             if result["status"] == "authenticated":
                 self.session = None
-            return result
+            messages = {
+                "waiting": "等待扫码",
+                "scanned": "已扫码，请确认登录",
+                "authenticated": "已登录",
+            }
+            return {**result, "message": messages[result["status"]]}
 
     def logout(self):
         with self.lock:
@@ -127,18 +148,23 @@ async def guard(request, call_next):
     return response
 
 
-def api(path, operation, model=None, *, query=False):
+def api(path, operation, model=None, *, query=False, method=None):
     """Validate JSON before running blocking SDK operations off the event loop."""
 
     async def endpoint(request):
         args = []
         if model:
             raw = bytearray()
+            # A 2 MiB text manifest can expand to six bytes per character in JSON.
+            maximum = 6 * MAX_FILE + 1024 if model is Batch else MAX_FILE
             async for chunk in request.stream():
-                if len(raw) + len(chunk) > MAX_FILE:
+                if len(raw) + len(chunk) > maximum:
                     raise HTTPException(413)
                 raw.extend(chunk)
-            args.append(model.model_validate_json(raw or b"{}"))
+            body = model.model_validate_json(raw or b"{}")
+            if model is Batch and body.content is None and len(raw) > MAX_FILE:
+                raise HTTPException(413)
+            args.append(body)
         elif query:
             args.append(request.query_params)
         else:
@@ -146,7 +172,7 @@ def api(path, operation, model=None, *, query=False):
         data = await run_in_threadpool(operation, *args, **request.path_params)
         return JSONResponse({"ok": True, "data": data})
 
-    return Route("/api/" + path, endpoint, methods=["POST" if model else "GET"])
+    return Route("/api/" + path, endpoint, methods=[method or ("POST" if model else "GET")])
 
 
 def create_app(client=None, root=None):
@@ -166,31 +192,120 @@ def create_app(client=None, root=None):
             raise HTTPException(404) from None
         return FileResponse(path)
 
+    def bootstrap():
+        return {
+            "token": token,
+            "csrf_token": token,
+            "version": version("kilidown"),
+            "home": str(home()),
+            "default_root": configured_roots()["default"],
+            "features": {"batch": True, "sse": True, "settings_write": False},
+        }
+
+    def settings():
+        return {
+            "home": str(home()),
+            "roots": configured_roots(),
+            "isolation": "DPAPI / 当前用户，工作进程使用独立临时目录",
+            "sqlite_version": sqlite3.sqlite_version,
+            "engines": {name: version(name) for name in ("yutto", "yt-dlp")},
+        }
+
     def health():
+        try:
+            binary("ffmpeg")
+            available = True
+        except Failure:
+            available = False
+        with FileLock("lifecycle.lock"):
+            lock = FileLock("worker.lock")
+            running = not lock.acquire()
+            lock.release()
         return {
             "status": "ok",
+            "worker_state": "running" if running else "idle",
+            "ffmpeg_available": available,
+            "sqlite_version": sqlite3.sqlite_version,
             "sqlite_source_id": client.store.one("SELECT sqlite_source_id() id")["id"],
+        }
+
+    def auth_status():
+        data = client.auth_status()
+        return {
+            **data,
+            "logged_in": data["authenticated"],
+            "user": {"username_masked": data["username_masked"]} if data["authenticated"] else None,
+            "expires_hint": None,
         }
 
     def library(query=None):
         params = dict(query or {})
+        if "offset" in params:
+            require("cursor" not in params or params["cursor"] == params["offset"])
+            params["cursor"] = params.pop("offset")
         require(
             params.keys()
             <= {"query", "uploader", "bvid", "asset_kind", "archive_id", "root_id", "limit", "cursor"}
         )
-        return client.library(
-            limit=int(params.pop("limit", 20)), offset=int(params.pop("cursor", 0)), **params
+        offset = int(params.pop("cursor", 0))
+        require(0 <= offset < 2**63)
+        return client.library(limit=int(params.pop("limit", 20)), offset=offset, **params)
+
+    def jobs(query):
+        require(set(query) <= {"status", "limit", "offset"})
+        limit, offset = int(query.get("limit", 20)), int(query.get("offset", 0))
+        require(1 <= limit <= 100 and 0 <= offset < 2**63)
+        status = query.get("status")
+        where = " WHERE status=?" if status else ""
+        args = (State(status).value,) if status else ()
+        total = client.store.one("SELECT count(*) n FROM jobs" + where, args)["n"]
+        rows = client.store.rows(
+            "SELECT job_id,idempotency_key,status,desired_state,created,"
+            "json_extract(spec,'$.preset') AS preset FROM jobs"
+            + where
+            + " ORDER BY created DESC,job_id LIMIT ? OFFSET ?",
+            (*args, limit, offset),
         )
+        return {
+            "status": "ok",
+            "jobs": rows,
+            "total": total,
+            "next_cursor": offset + limit if offset + limit < total else None,
+        }
+
+    def submit(body):
+        options = body.model_dump(include=set(Selection.model_fields), exclude_unset=True)
+        if body.audio_format or body.audio_policy:
+            require(not options.get("format"))
+            codec = "aac" if body.audio_format == "m4a" else body.audio_format
+            options["format"] = {"audio_codec": codec, "audio_policy": body.audio_policy}
+        selectors = {"expand", "parts", "since_pubdate", "keyword_filter"}
+        if (
+            body.max_items is None
+            and not selectors.intersection(options)
+            and all(source(value)["kind"] == "single" for value in body.inputs)
+        ):
+            request = Request(inputs=body.inputs, idempotency_key=body.idempotency_key, **options)
+            result = client.request(request, dry_run=body.dry_run)
+            return {**result, "accepted_inputs": len(body.inputs)}
+        manifest = Manifest(
+            items=body.inputs, defaults=Selection(**options), max_items=body.max_items or MAX_ITEMS
+        )
+        return client.batch(manifest, key=body.idempotency_key, dry_run=body.dry_run)
 
     def job(query=None, *, job_id):
         params = dict(query or {})
         require(params.keys() <= {"limit", "cursor", "detail"})
-        return client.status(
+        data = client.status(
             job_id,
             detail=params.get("detail", "items"),
             cursor=int(params.get("cursor", 0)),
             limit=int(params.get("limit", 100)),
         )
+        for item in data.get("items", []):
+            if item["media"]:
+                item.update(title=item["media"]["title"], p_index=item["media"]["p_index"])
+        return data
 
     async def events(request):
         job_id = request.path_params["job_id"]
@@ -201,7 +316,10 @@ def create_app(client=None, root=None):
             while True:
                 payload = json.dumps({"ok": True, "data": snapshot}, ensure_ascii=False)
                 yield f"event: job.snapshot\ndata: {payload}\n\n"
-                if snapshot["status"] in TERMINAL or await request.is_disconnected():
+                if snapshot["status"] in TERMINAL:
+                    yield "event: done\ndata: {}\n\n"
+                    return
+                if await request.is_disconnected():
                     return
                 await asyncio.sleep(1)
                 snapshot = await run_in_threadpool(client.status, job_id)
@@ -211,13 +329,23 @@ def create_app(client=None, root=None):
         )
 
     def batch(body, *, validate):
-        return client.batch(body.manifest, key=body.idempotency_key, dry_run=validate)
+        manifest = body.manifest
+        if manifest is None:
+            require(body.content is not None and body.format)
+            blob = body.content.encode()
+            if len(blob) > MAX_FILE:
+                raise HTTPException(413)
+            manifest = parse_manifest(blob, body.format)
+        else:
+            require(body.content is None and body.format is None)
+        return client.batch(manifest, key=body.idempotency_key, dry_run=validate)
 
-    def save(body):
+    def save(body, name=None):
+        require(name is None or name == body.preset_id)
         changes = Overrides.model_validate(
             body.model_dump(exclude={"preset_id", "base"}, exclude_unset=True)
         )
-        return save_preset(body.preset_id, body.base, changes)
+        return save_preset(body.preset_id, body.base, changes, op="update" if name else "create")
 
     def control(body, job_id, action):
         require(action in ("pause", "resume", "cancel"), "NOT_FOUND")
@@ -227,15 +355,19 @@ def create_app(client=None, root=None):
         Route("/", static),
         Route("/static/{name:path}", static),
         Route("/assets/brand/{name:path}", static),
-        api("bootstrap", lambda: {"token": token}),
+        api("bootstrap", bootstrap),
         api("health", health),
-        api("auth/status", client.auth_status),
+        api("auth/status", auth_status),
         api("auth/qr/start", lambda body: login.start(), DTO),
         api("auth/qr/poll", login.poll, Poll),
         api("auth/logout", lambda body: login.logout(), DTO),
-        api("inspect", lambda body: client.inspect(body.input, body.include_formats), Inspect),
-        api("jobs", lambda: client.status(recent=True)),
-        api("jobs", client.request, Request),
+        api(
+            "inspect",
+            lambda body: client.inspect(body.input, body.include_formats, include_pages=True),
+            Inspect,
+        ),
+        api("jobs", jobs, query=True),
+        api("jobs", submit, Job),
         api("jobs/{job_id}", job, query=True),
         Route("/api/jobs/{job_id}/events", events),
         api("jobs/{job_id}/{action}", control, DTO),
@@ -243,11 +375,12 @@ def create_app(client=None, root=None):
         api("batch/submit", lambda body: batch(body, validate=False), Batch),
         api("presets", presets),
         api("presets", save, SavePreset),
+        api("presets/{name}", save, SavePreset, method="PUT"),
         api("presets/{name}", lambda name: describe(name, get_preset(name))),
         api("library", library, query=True),
         api("library/verify", lambda body: client.verify(**body.model_dump()), Verification),
         api("library/{ref}", client.summary),
-        api("settings", lambda: {"roots": configured_roots()}),
+        api("settings", settings),
     ]
     app = Starlette(
         routes=routes,

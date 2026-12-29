@@ -175,16 +175,21 @@ def load_manifest(path):
     require(file.is_file(), "NOT_FOUND", "Missing local manifest")
     with file.open("rb") as f:
         blob = f.read(MAX_FILE + 1)
+    return parse_manifest(blob, file.suffix.lower()[1:])
+
+
+def parse_manifest(blob, fmt):
+    require(fmt in {"json", "jsonl", "yaml", "yml"})
     require(len(blob) <= MAX_FILE, "INVALID_INPUT", "Manifest exceeds 2 MiB")
     try:
         text = blob.decode("utf-8-sig")
-        if file.suffix.lower() == ".jsonl":
+        if fmt == "jsonl":
             obj = []
             for line in text.splitlines():
                 if line.strip():
                     require(len(obj) < MAX_INPUTS)
                     obj.append(json.loads(line, object_pairs_hook=_unique))
-        elif file.suffix.lower() == ".json":
+        elif fmt == "json":
             obj = json.loads(text, object_pairs_hook=_unique)
         else:
             obj = yaml_document(text)

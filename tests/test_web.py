@@ -66,15 +66,16 @@ async def test_jobs_and_sse(api):
     events = await api.get(path + "/events")
     assert events.headers["content-type"].startswith("text/event-stream")
     assert events.text.startswith("event: job.snapshot\ndata: ")
-    assert json.loads(events.text.split("data: ")[1])["data"]["status"] == "cancelled"
+    snapshot, done, _ = events.text.split("\n\n")
+    data = json.loads(snapshot.split("data: ", 1)[1])["data"]
+    assert data["status"] == "cancelled" and data["progress_percent"] == 100
+    assert done.startswith("event: done\n")
     assert (await api.get("/api/jobs/unknown/events")).status_code == 404
 
 
-async def test_api(api, client, monkeypatch):
+async def test_api(api, client):
     for path in ("health", "settings", "auth/status", "presets", "library?limit=1"):
         assert (await api.get("/api/" + path)).json()["ok"]
-    monkeypatch.setattr(client, "inspect", lambda value, formats: {"input": value})
-    assert (await api.post("/api/inspect", json={"input": "AV1"})).json()["data"]["input"] == "AV1"
     assert (await api.post("/api/library/verify", json={"deep": True})).json()["data"]["valid"]
     assert (await api.post("/api/presets", json={"preset_id": "demo"})).json()["ok"]
     assert (await api.get("/api/presets/demo")).json()["data"]["preset_id"] == "demo"
@@ -108,16 +109,158 @@ async def test_qr(api, monkeypatch):
     )
     monkeypatch.setattr(web.Bili, "json", lambda *args: next(replies))
     monkeypatch.setattr(web.Bili, "nav", lambda self: {"isLogin": True, "uname": "Demo"})
-    start = await api.post("/api/auth/qr/start")
+    start = await api.post("/api/auth/qr/start", json={})
     assert "private" not in start.text
     data = start.json()["data"]
+    assert data["qrcode_key"] == data["session_id"]
+    assert data["svg"].startswith("<svg") and "https://" not in data["svg"]
     assert data["qr_data_url"].startswith("data:image/png")
     body = {"session_id": data["session_id"]}
     for status in ("waiting", "scanned", "authenticated"):
         reply = await api.post("/api/auth/qr/poll", json=body)
         assert reply.json()["data"]["status"] == status and "private" not in reply.text
+        assert reply.json()["data"]["message"]
+        body = {"qrcode_key": data["qrcode_key"]}
+    assert (await api.get("/api/auth/status")).json()["data"]["logged_in"]
     assert (await api.post("/api/auth/qr/poll", json=body)).status_code == 400
     assert not (await api.post("/api/auth/logout")).json()["data"]["authenticated"]
+
+
+async def test_console_inspect(api, client, monkeypatch):
+    info = {
+        "bvid": "BV1xx411c7mD",
+        "owner": {"name": "demo"},
+        "title": "video",
+        "pubdate": 1700000000,
+        "pic": "https://i0.hdslb.com/example.jpg",
+        "pages": [{"cid": 1, "part": "first", "duration": 33}, {"cid": 2, "part": "second"}],
+    }
+    remote = client.remote()
+    monkeypatch.setattr(remote, "video_info", lambda value: (info, ""))
+    monkeypatch.setattr(remote, "formats", lambda media: {"tracks": [], "available_qualities": [80]})
+    monkeypatch.setattr(remote, "languages", lambda media: [])
+    data = (await api.post("/api/inspect", json={"input": "AV1"})).json()["data"]
+    assert data["pages"][1]["part"] == "second" and data["cover"] == info["pic"]
+    assert data["available_qualities"] == [80] and data["p_index"] == 1
+    with pytest.raises(Failure):
+        client.inspect("AV1")
+
+
+async def test_console_info(api, tmp_path):
+    boot = (await api.get("/api/bootstrap")).json()["data"]
+    assert boot["csrf_token"] == boot["token"] == api.headers["X-Kilidown-Token"]
+    assert boot["version"] and boot["features"]["sse"]
+    settings = (await api.get("/api/settings")).json()["data"]
+    assert settings["home"] == boot["home"] == str(tmp_path / "home")
+    assert settings["roots"]["default"] == boot["default_root"]
+    assert settings["isolation"] and settings["engines"]["yutto"]
+    assert (await api.put("/api/settings", json={})).status_code == 405
+    health = (await api.get("/api/health")).json()["data"]
+    assert health["sqlite_version"] == settings["sqlite_version"]
+    assert health["worker_state"] == "idle" and isinstance(health["ffmpeg_available"], bool)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "content"),
+    [
+        ("json", '{"items":["AV1","AV2"]}'),
+        ("yaml", "inputs:\n  - AV1\n  - AV2"),
+        ("jsonl", '"AV1"\n{"input":"AV2"}'),
+    ],
+)
+async def test_console_batch(api, store, fmt, content):
+    body = {"format": fmt, "content": content}
+    result = (await api.post("/api/batch/validate", json=body)).json()["data"]
+    assert result["accepted_inputs"] == 2 and result["source_kinds"] == ["single"]
+    assert result["max_items"] == 1000 and not store.recent()
+    result = (await api.post("/api/batch/submit", json=body)).json()["data"]
+    assert result["job_id"] and result["status"] == "queued"
+
+
+async def test_console_batch_errors(api, store):
+    for body in [
+        {"format": "json", "content": '{"items":["AV1"],"items":["AV2"]}'},
+        {"format": "yaml", "content": "items: [&a AV1, *a]"},
+        {"format": "jsonl"},
+        {"format": "json", "content": "[]", "manifest": {"items": ["AV1"]}},
+    ]:
+        assert (await api.post("/api/batch/submit", json=body)).status_code == 400
+    body = {"format": "json", "content": '["AV1"]'.ljust(web.MAX_FILE)}
+    assert (await api.post("/api/batch/validate", json=body)).status_code == 200
+    body["content"] += " "
+    assert (await api.post("/api/batch/submit", json=body)).status_code == 413
+    assert not store.recent()
+
+
+async def test_console_job(api, store):
+    body = {
+        "inputs": ["AV1"],
+        "preset": "audio_podcast",
+        "engine": "yt_dlp",
+        "assets": {
+            "cover": "webp",
+            "subtitles": "none",
+            "danmaku": "both",
+            "metadata_json": True,
+            "nfo": False,
+        },
+        "audio_format": "m4a",
+        "audio_policy": "copy",
+        "dry_run": True,
+    }
+    simple = (await api.post("/api/jobs", json=body)).json()["data"]
+    assert simple["status"] == "dry_run" and simple["accepted_inputs"] == 1
+    assert simple["effective"]["format"] == {"audio_codec": "aac", "audio_policy": "copy"}
+    body.update(
+        expand="parts", parts=[1, 3], max_items=4, since_pubdate="2026-01-01", keyword_filter="test"
+    )
+    preview = (await api.post("/api/jobs", json=body)).json()["data"]
+    assert preview["source_kinds"] == ["parts"] and preview["max_items"] == 4
+    assert not store.recent()
+    body["dry_run"] = False
+    jid = (await api.post("/api/jobs", json=body)).json()["data"]["job_id"]
+    spec = json.loads(store.one("SELECT spec FROM jobs WHERE job_id=?", (jid,))["spec"])["batch"][0]
+    assert spec["origin"]["parts"] == [1, 3] and spec["options"]["assets"] == body["assets"]
+    assert spec["since"] == body["since_pubdate"] and spec["keyword"] == "test"
+    assert spec["options"]["engine"] == "yt_dlp"
+    assert (await api.post("/api/jobs", json={**body, "max_items": 1})).status_code == 400
+    collection = {"inputs": ["https://space.bilibili.com/123/video"], "dry_run": True}
+    assert (await api.post("/api/jobs", json=collection)).json()["data"]["source_kinds"] == ["up"]
+
+
+async def test_console_pagination(api, client, monkeypatch):
+    for value in ("AV1", "AV2"):
+        await api.post("/api/jobs", json={"inputs": [value]})
+    path = "/api/jobs?status=queued&limit=1&offset="
+    first, second = [(await api.get(path + str(i))).json()["data"] for i in (0, 1)]
+    assert first["total"] == 2 and first["next_cursor"] == 1 and second["next_cursor"] is None
+    assert first["jobs"][0]["job_id"] != second["jobs"][0]["job_id"]
+    monkeypatch.setattr(client, "library", lambda **params: params)
+    for key in ("cursor", "offset"):
+        data = (await api.get(f"/api/library?query=demo&limit=10&{key}=10")).json()["data"]
+        assert data == {"query": "demo", "limit": 10, "offset": 10}
+    assert (await api.get("/api/library?offset=1&cursor=2")).status_code == 400
+
+
+async def test_console_presets(api):
+    path = "/api/presets"
+    body = {
+        "name": "demo",
+        "base": "archive_1080p",
+        "root_id": "default",
+        "engine": "yutto",
+        "naming_template": "{title}",
+        "assets": {"cover": "jpg"},
+        "format": {},
+    }
+    assert (await api.post(path, json=body)).json()["data"]["preset_id"] == "demo"
+    assert (await api.post(path, json=body)).status_code == 409
+    assert (await api.put(path + "/other", json=body)).status_code == 400
+    assert (await api.put(path + "/other", json={**body, "name": "other"})).status_code == 404
+    body["engine"] = "yt_dlp"
+    assert (await api.put(path + "/demo", json=body)).json()["data"]["engine"] == "yt_dlp"
+    assert (await api.get(path + "/demo")).json()["data"]["engine"] == "yt_dlp"
+    assert (await api.put(path + "/archive_4k", json={"name": "archive_4k"})).status_code == 409
 
 
 def test_binding(monkeypatch, capsys):

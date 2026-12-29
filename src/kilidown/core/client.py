@@ -131,11 +131,15 @@ class Client:
             ),
         }
 
-    def inspect(self, value, include_formats=True):
+    def inspect(self, value, include_formats=True, *, include_pages=False):
         from kilidown.adapters.postprocess import metadata
 
         client = self.remote()
-        m = client.resolve(normalize(value))
+        if include_pages:
+            info, page = client.video_info(normalize(value))
+            m = client.media_from_info(info, page or 1)
+        else:
+            m = client.resolve(normalize(value))
         result = {
             **metadata(m),
             "source_kind": "video",
@@ -144,6 +148,11 @@ class Client:
                 self.store.one("SELECT 1 FROM downloaded_assets WHERE bvid=? AND cid=?", (m.bvid, m.cid))
             ),
         }
+        if include_pages:
+            result["cover"] = m.cover
+            result["pages"] = [
+                {"part": p.get("part", ""), "duration": p.get("duration")} for p in info["pages"]
+            ]
         if include_formats:
             formats = client.formats(m)
             tracks = formats.pop("tracks")

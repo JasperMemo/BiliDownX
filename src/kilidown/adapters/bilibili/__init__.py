@@ -207,6 +207,10 @@ class Bili:
 
     def resolve(self, value):
         info, page = self.video_info(value)
+        return self.media_from_info(info, page)
+
+    @staticmethod
+    def media_from_info(info, page):
         bvid = info["bvid"]
         pages = info.get("pages") or []
         require(page or len(pages) == 1, "INVALID_INPUT", "Choose a single part with ?p=N")
