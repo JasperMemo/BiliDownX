@@ -109,7 +109,7 @@ export function specification(data) {
     <div>帧率 ${esc(rates.join(" / ") || "未知")}</div>
     ${missing.length ? `<p>本次未返回可选流，以下档位不可用：${esc(missing.map(qualityLabel).join("、"))}。请核对登录状态、账号权益和片源限制。</p>` : ""}
     <p>严格 4K 归档需登录并具备相应权益。${available.includes(120) ? "" : "当前分 P 未返回 4K 档位，严格 4K 下载将失败。"}其他分 P 的规格需分别确认。</p>
-    ${data.subtitle_error?.code === "AUTH_REQUIRED" ? "<p>查看字幕需登录。</p>" : ""}
+    ${data.subtitle_error?.code === "ERR_AUTH_REQUIRED" ? "<p>查看字幕需登录。</p>" : ""}
     ${data.available_subtitle_langs?.length ? `<div>字幕 ${esc(data.available_subtitle_langs.join("、"))}</div>` : ""}
   </section>`;
 }

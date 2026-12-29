@@ -11,8 +11,8 @@ export const presets = Object.keys(builtins).map(preset_id => ({
   naming_template: template, assets: defaultAssets, format: {},
 }));
 export const qualityNames = {
-  127: "8K", 126: "杜比视界", 125: "HDR", 120: "4K 档位", 116: "1080P 60", 112: "1080P+",
-  80: "1080P", 74: "720P 60", 64: "720P", 32: "480P", 16: "360P",
+  127: "8K", 126: "杜比视界", 125: "HDR", 120: "4K 档位", 116: "1080P（116 档）", 112: "1080P+",
+  80: "1080P", 74: "720P（74 档）", 64: "720P", 32: "480P", 16: "360P",
 };
 export const states = {
   running: "进行中", retry_wait: "等待重试", queued: "排队中", paused: "已暂停",
