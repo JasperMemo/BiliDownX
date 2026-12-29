@@ -11,7 +11,14 @@ export function unwrap(reply, status = 200) {
   throw new ApiError(reply?.error || { message: "本地服务响应格式异常，请检查服务版本" }, status);
 }
 
+function desktopBridge() {
+  const core = globalThis.__TAURI__?.core ?? globalThis.__TAURI_INTERNALS__;
+  if (core || globalThis.location?.protocol === "tauri:" ||
+      globalThis.location?.hostname === "tauri.localhost") return core ?? {};
+}
+
 export class Client {
+  #desktop = desktopBridge();
   #token = "";
   #mock;
   constructor(transport = globalThis.fetch, onStatus = () => {}) {
@@ -22,6 +29,7 @@ export class Client {
   get demo() { return Boolean(this.#mock); }
 
   async connect(forceDemo = false) {
+    if (this.#desktop) return this.request("/bootstrap");
     if (!forceDemo) {
       try {
         const data = await this.request("/bootstrap");
@@ -45,6 +53,31 @@ export class Client {
     if (remote && this.cooling?.()) {
       throw new ApiError({ message: "风控冷却中，请稍后手动重试" });
     }
+    if (this.#desktop) {
+      let result, timer;
+      try {
+        const request = this.#desktop.invoke("api_request", { path, method, body: body ?? null });
+        const deadline = new Promise((_, reject) => {
+          timer = setTimeout(reject, path === "/bootstrap" ? 15000 : 65000);
+        });
+        result = await Promise.race([request, deadline]);
+        if (!result?.reply || !Number.isInteger(result.status)) throw Error();
+      } catch (err) {
+        if (err === "missing_tools") {
+          throw new ApiError({ code: "MISSING_TOOLS", message: "缺少媒体工具，请检查安装目录" });
+        }
+        throw new ApiError({ code: "DESKTOP_DISCONNECTED", message: "桌面服务连接中断，请重新连接并核对任务状态" });
+      } finally {
+        clearTimeout(timer);
+      }
+      const { reply, status } = result;
+      this.onStatus(reply.error || reply.data, status);
+      if ([401, 403, 404].includes(status) || status >= 500) {
+        throw new ApiError({ ...reply.error, message: (reply.error?.message || `桌面服务返回 HTTP ${status}`) +
+          "，请重新连接并核对任务状态" }, status);
+      }
+      return unwrap(reply, status);
+    }
     if (this.#mock) return this.#mock(path, body, method);
     const headers = { Accept: "application/json" };
     const init = { method, headers, cache: "no-store", mode: "same-origin", redirect: "error" };
@@ -65,6 +98,34 @@ export class Client {
   }
 
   watch(id, receive, finish, lost) {
+    if (this.#desktop) {
+      if (!this.#desktop.Channel) return null;
+      const events = new this.#desktop.Channel();
+      const subscription = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+      let closed = false;
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        this.#desktop.invoke("unwatch", { subscription }).catch(() => {});
+      };
+      events.onmessage = reply => {
+        if (closed) return;
+        if (reply.done) {
+          close();
+          finish();
+        } else {
+          const data = unwrap(reply);
+          this.onStatus(data);
+          receive(data);
+        }
+      };
+      this.#desktop.invoke("watch", { id, subscription, events }).catch(() => {
+        if (closed) return;
+        close();
+        lost();
+      });
+      return { close };
+    }
     if (this.demo || !globalThis.EventSource) return null;
     let stream;
     try { stream = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`); }

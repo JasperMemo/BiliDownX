@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "Local main WebView only",
+  "windows": ["main"],
+  "permissions": []
+}
