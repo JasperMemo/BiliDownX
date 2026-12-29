@@ -1,0 +1,27 @@
+{
+  "tools": ["CPython 3.14.6", "uv 0.11.24", "Node 24", "Rust", "freezer + hooks", "ffmpeg", "ffprobe"],
+  "missing": ["media tool lock", "freezer + hooks lock", "Rust host", "signing", "native smoke"],
+  "targets": {
+    "windows-x64": {
+      "runner": "windows-2025",
+      "triple": "x86_64-pc-windows-msvc",
+      "extension": "zip",
+      "tools": ["MSVC", "WebView2", "Authenticode + timestamp"],
+      "missing": ["Windows host integration"]
+    },
+    "macos-arm64": {
+      "runner": "macos-15",
+      "triple": "aarch64-apple-darwin",
+      "extension": "dmg",
+      "tools": ["Xcode", "WKWebView", "Developer ID", "notarytool"],
+      "missing": ["macOS runtime", "notarization"]
+    },
+    "macos-x64": {
+      "runner": "macos-15-intel",
+      "triple": "x86_64-apple-darwin",
+      "extension": "dmg",
+      "tools": ["Xcode", "WKWebView", "Developer ID", "notarytool"],
+      "missing": ["macOS runtime", "notarization"]
+    }
+  }
+}
