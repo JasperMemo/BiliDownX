@@ -1,50 +1,91 @@
 """Bounded, read-only expansion through the normal throttled Bili client."""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from kilidown.adapters.bilibili import API
 from kilidown.domain import Failure, digest, normalize, require
 
+MAX_PAGES = 100
+
+
+@dataclass
+class CollectionPage:
+    rows: list
+    data: dict
+    number: int
+    size: int
+    kind: str
+
+    @property
+    def token(self):
+        return digest([r.get("bvid") or r.get("aid") for r in self.rows])
+
+    @property
+    def title(self):
+        meta = self.data.get("meta") or self.data.get("info") or {}
+        return meta.get("title") or meta.get("name") or ""
+
+    @property
+    def more(self):
+        pg = self.data.get("page") or {}
+        count = pg.get("total", pg.get("count"))
+        more = self.data.get("has_more")
+        if more is not None:
+            return more
+        if count is not None:
+            size = pg.get("page_size") or pg.get("ps") or pg.get("size") or self.size
+            return self.number * int(size) < int(count)
+        return self.kind != "toview" and len(self.rows) >= self.size
+
+
+def read_page(client, origin, number):
+    """Read one raw archive page through the caller's throttled client."""
+    require(type(number) is int and 1 <= number <= MAX_PAGES, message="Page outside 1..100")
+    kind = origin["kind"]
+    params = {k: v for k, v in origin.items() if k != "kind"}
+    size = 20 if kind == "favorite" else 30
+    page = {**params, "pn": number, "ps": size}
+    if kind == "up":
+        data = client.signed("/x/space/wbi/arc/search", {**page, "order": "pubdate", "tid": 0})
+        rows = data["list"]["vlist"]
+    elif kind == "season":
+        data = client.json(
+            API + "/x/polymer/web-space/seasons_archives_list",
+            {**params, "sort_reverse": "false", "page_num": number, "page_size": size},
+        )
+        rows = data["archives"]
+    elif kind == "series":
+        data = client.json(API + "/x/series/archives", {**page, "only_normal": "true"})
+        rows = data["archives"]
+    elif kind == "favorite":
+        data = client.json(API + "/x/v3/fav/resource/list", {**page, "platform": "web"})
+        rows = data["medias"] or []
+    elif kind == "toview":
+        require(client.cookies.get("SESSDATA"), "AUTH_REQUIRED")
+        # The web endpoint normally returns one complete snapshot.
+        data = client.json(API + "/x/v2/history/toview/web", page)
+        rows = data["list"] or []
+    else:
+        raise Failure("INVALID_INPUT")
+    require(isinstance(rows, list), "VERIFY")
+    return CollectionPage(rows, data, number, size, kind)
+
 
 def listed(client, origin, tick):
     kind = origin["kind"]
-    params = {k: v for k, v in origin.items() if k != "kind"}
     if kind == "toview":
         require(client.cookies.get("SESSDATA"), "AUTH_REQUIRED")
     visited = set()
     # Independent cap on page work, even for sources whose filters keep no records.
-    for number in range(1, 101):
+    for number in range(1, MAX_PAGES + 1):
         tick("expanding")
-        size = 20 if kind == "favorite" else 30
-        page = {**params, "pn": number, "ps": size}
-        if kind == "up":
-            data = client.signed("/x/space/wbi/arc/search", {**page, "order": "pubdate", "tid": 0})
-            rows = data["list"]["vlist"]
-        elif kind == "season":
-            data = client.json(
-                API + "/x/polymer/web-space/seasons_archives_list",
-                {**params, "sort_reverse": "false", "page_num": number, "page_size": size},
-            )
-            rows = data["archives"]
-        elif kind == "series":
-            data = client.json(API + "/x/series/archives", {**page, "only_normal": "true"})
-            rows = data["archives"]
-        elif kind == "favorite":
-            data = client.json(API + "/x/v3/fav/resource/list", {**page, "platform": "web"})
-            rows = data["medias"] or []
-        elif kind == "toview":
-            # The web endpoint normally returns one complete snapshot.
-            data = client.json(API + "/x/v2/history/toview/web", page)
-            rows = data["list"] or []
-        else:
-            raise Failure("INVALID_INPUT")
-        require(isinstance(rows, list), "VERIFY")
-        token = digest([r.get("bvid") or r.get("aid") for r in rows])
+        page = read_page(client, origin, number)
+        token = page.token
         require(token not in visited, "VERIFY", "Upstream repeated a page")
         visited.add(token)
-        meta = data.get("meta") or data.get("info") or {}
-        title = meta.get("title") or meta.get("name") or ""
-        for row in rows:
+        title = page.title
+        for row in page.rows:
             if kind == "favorite" and row.get("type", 2) != 2:
                 continue
             if row.get("bvid"):
@@ -57,20 +98,14 @@ def listed(client, origin, tick):
                         yield {**row, "p": part, "cid": None}, title
                 else:
                     yield row, title
-        pg = data.get("page") or {}
-        count = pg.get("total", pg.get("count"))
-        more = data.get("has_more")
-        if more is None:
-            if count is not None:
-                more = number * int(pg.get("page_size") or pg.get("ps") or pg.get("size") or size) < int(
-                    count
-                )
-            else:
-                more = kind != "toview" and len(rows) >= size
-        if not more:
+        if not page.more:
             return
-        require(rows, "VERIFY", "Empty upstream page with more results")
+        require(page.rows, "VERIFY", "Empty upstream page with more results")
     raise Failure("INVALID_INPUT", "Too many source pages")
+
+
+def publication_time(row):
+    return row.get("pubdate") or row.get("created") or row.get("pubtime") or row.get("pubts")
 
 
 def include(selector, row):
@@ -78,7 +113,7 @@ def include(selector, row):
     if keyword and keyword.casefold() not in str(row.get("title", "")).casefold():
         return False
     if selector.get("since"):
-        stamp = row.get("pubdate") or row.get("created") or row.get("pubtime") or row.get("pubts")
+        stamp = publication_time(row)
         if not stamp:
             return False
         return (
