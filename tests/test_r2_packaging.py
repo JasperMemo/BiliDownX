@@ -44,11 +44,13 @@ def run(script, *args, cwd=ROOT):
 
 
 def test_unique_plans_and_blocked_assembly(tmp_path):
+    stage = tmp_path / "dist"
+    stage.mkdir()
     version = tomllib.loads((ROOT / "pyproject.toml").read_text("utf-8"))["project"]["version"]
     names = set()
     for target in TARGETS:
-        args = ["--target", target, "--stage", str(tmp_path)]
-        result = run("assemble.py", *args, "--dry-run", cwd=tmp_path)
+        args = ["--target", target, "--stage", str(stage)]
+        result = run("assemble.py", *args, "--dry-run", cwd=stage)
         assert result.returncode == 0, result.stderr
         plan = json.loads(result.stdout)
         windows = target == "windows-x64"
@@ -72,10 +74,10 @@ def test_unique_plans_and_blocked_assembly(tmp_path):
         assert plan["templates"]["manifest"]["sha256"] is None
         assert plan["templates"]["manifest"]["smoke"] is None
         assert len(plan["templates"]["sbom"]["components"]) == 2
-        blocked = run("assemble.py", *args, cwd=tmp_path)
+        blocked = run("assemble.py", *args, cwd=stage)
         assert blocked.returncode == 1
         assert json.loads(blocked.stdout) == plan
-        assert not list(tmp_path.iterdir())
+        assert not list(stage.iterdir())
 
 
 @pytest.mark.parametrize("target", ["linux-x64", "windows-arm64", "other"])
