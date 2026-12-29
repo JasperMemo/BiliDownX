@@ -1,0 +1,145 @@
+import { preview, validatePreset } from "./model.js";
+import { $, $$, assetBadges, assetFields, badge, busy, empty, errorText, esc, feedback, icon,
+  options, pager, presetLabel, readAssets, toast } from "./ui.js";
+
+const healthLabels = { healthy: "健康", ok: "健康", missing: "缺失", damaged: "损坏", corrupt: "损坏" };
+function entry(row) {
+  const assets = row.assets || [];
+  const probe = assets.find(a => ["video", "audio"].includes(a.kind))?.probe || row.probe || {};
+  const quality = probe.quality || (probe.height ? probe.height + "p" : "画质未知");
+  const codec = probe.codec || probe.video_codec || probe.audio_codec || "编码未知";
+  const state = row.health || row.verify_status;
+  return `<article class="panel padded stack">
+    <div class="between wrap"><h2>${esc(row.title || row.bvid)}</h2>
+      ${badge(healthLabels[state] || "未巡检", ["healthy", "ok"].includes(state) ? "green" : "")}</div>
+    <div class="meta">${esc(row.uploader)} · ${esc(quality)} · ${esc(codec)}</div>
+    <div class="tags">${assetBadges(assets)}</div>
+    ${assets.map(a => `<code>${esc(a.abs_path)}</code>`).join("")}</article>`;
+}
+export function library({ api }) {
+  const root = $("#library");
+  root.innerHTML = `<div class="between wrap"><form class="line grow"><input aria-label="标题或 UP 主" placeholder="搜索标题或 UP 主">
+      <button>${icon("search")}搜索</button></form>
+    <div class="line"><button data-verify="quick" title="跳过未变化的文件">增量巡检</button>
+      <button data-verify="deep" title="额外检查媒体流">深度巡检</button></div></div>
+    <div class="feedback" role="status"></div><div class="report"></div>
+    <div class="list stack"></div>`;
+  const list = $(".list", root), message = $(".feedback", root), input = $("input", root);
+  let query = "", revision = 0;
+  async function load(offset = 0) {
+    const rev = ++revision;
+    try {
+      const data = await api.request(`/library?query=${encodeURIComponent(query)}&limit=10&offset=${offset}`);
+      if (rev !== revision) return;
+      list.innerHTML = data.entries.map(entry).join("") + pager(offset, data.next_cursor, 10, data.total);
+      if (!data.entries.length) {
+        list.innerHTML = query ? empty("未找到匹配的归档", "请尝试其他标题或 UP 主。") +
+          '<button class="text">清除搜索</button>' : empty("媒体库为空", "完成归档后，可在这里查看文件和巡检结果。") +
+          '<a href="#workspace">返回视频解析</a>';
+        if (query) $("button", list).onclick = () => { input.value = query = ""; load(); };
+      }
+      for (const b of $$("[data-page]", list)) b.onclick = () => load(+b.dataset.page);
+    } catch (err) { if (rev === revision) feedback(message, errorText(err), true); }
+  }
+  $("form", root).onsubmit = e => {
+    e.preventDefault();
+    query = input.value.trim();
+    feedback(message);
+    load();
+  };
+  const buttons = $$("[data-verify]", root);
+  for (const b of buttons) b.onclick = async () => {
+    buttons.forEach(btn => busy(btn, true));
+    feedback(message, "正在巡检本机文件…");
+    const deep = b.dataset.verify === "deep";
+    try {
+      const result = await api.request("/library/verify", { incremental: !deep, deep });
+      if (!root.contains(list)) return;
+      const counts = result.counts || result.summary || result;
+      const issues = (result.issues || result.diagnostics || result.items || [])
+        .filter(i => !["healthy", "ok", "skipped"].includes(i.status));
+      const missing = issues.filter(i => (i.reason || i.status)?.toLowerCase() === "missing").length;
+      const healthy = counts.checked == null ? "—" : counts.checked - issues.length;
+      $(".report", root).innerHTML = `<div class="notice">健康 ${esc(counts.healthy ?? counts.ok ?? healthy)}
+        · 缺失 ${esc(counts.missing ?? missing)} · 损坏 ${esc(counts.damaged ?? counts.corrupt ?? issues.length - missing)}
+        · 跳过 ${esc(counts.skipped ?? counts.reused ?? 0)}
+        ${issues.map(i => `<div class="bad">${esc(i.abs_path || i.path || i.asset_id)} · ${esc(i.reason || i.message || i.status)}</div>`).join("")}</div>`;
+      feedback(message);
+      load();
+    } catch (err) { feedback(message, errorText(err), true); }
+    finally { buttons.forEach(btn => busy(btn, false)); }
+  };
+  load();
+  return () => { revision++; };
+}
+
+function describe(fields) {
+  return Object.entries(fields).map(([label, value]) => `<div><small>${label}</small>
+    <code>${esc(typeof value === "object" && value ? JSON.stringify(value) : value ?? "未知")}</code></div>`).join("");
+}
+function editor(app, form, roots, name) {
+  const preset = app.presets.find(p => p.preset_id === name) || app.presets[0];
+  const entries = Object.fromEntries(app.presets.map(p => [p.preset_id, presetLabel(p)]));
+  form.innerHTML = `<h2>${icon("sliders")}下载预设</h2>
+    <label>选择预设<select name="preset">${options(entries, preset.preset_id)}</select></label>
+    <small>${preset.is_builtin ? "内置预设只读，填写新名称以保存副本。" : "保留名称更新当前预设，修改名称另存副本。"}</small>
+    <div class="two"><label>预设名称<input name="presetName" required maxlength="48" placeholder="my_archive"
+      value="${preset.is_builtin ? "" : esc(preset.preset_id)}"></label>
+    <label>归档根目录<select name="root_id" required>${options(roots, preset.root_id)}</select></label></div>
+    <label>相对路径模板<input required name="naming_template" maxlength="180" value="${esc(preset.naming_template)}"></label>
+    <code class="preview"></code>
+    ${assetFields(preset)}
+    <div class="feedback" role="alert"></div><button class="primary" ${Object.keys(roots).length ? "" : "disabled"}>保存预设</button>`;
+  const f = form.elements, message = $(".feedback", form);
+  f.preset.onchange = () => editor(app, form, roots, f.preset.value);
+  function render() {
+    const node = $(".preview", form);
+    try { feedback(node, preview(f.naming_template.value, f.presetName.value || preset.preset_id)); }
+    catch (err) { feedback(node, err.message, true); }
+  }
+  f.naming_template.oninput = f.presetName.oninput = render;
+  render();
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const button = $("button", form);
+    if (button.disabled) return;
+    const name = f.presetName.value, naming_template = f.naming_template.value;
+    try {
+      validatePreset(name, naming_template);
+      const update = name === preset.preset_id;
+      if (!update && app.presets.some(p => p.preset_id === name)) throw Error("该名称已存在，请先选择对应预设");
+      const { engine, assets, audio_format, audio_policy } = readAssets(form);
+      const format = audio_format ? { audio_codec: audio_format === "m4a" ? "aac" : audio_format, audio_policy } : {};
+      busy(button, true);
+      f.preset.disabled = true;
+      await app.api.request(update ? "/presets/" + name : "/presets",
+        { name, base: preset.base, root_id: f.root_id.value, naming_template, engine, assets, format }, update ? "PUT" : "POST");
+      await app.refreshPresets(name);
+      editor(app, form, roots, name);
+      toast("已保存预设");
+    } catch (err) { feedback(message, errorText(err), true); }
+    finally { busy(button, false); f.preset.disabled = false; }
+  };
+}
+export function settings(app) {
+  const root = $("#settings");
+  root.innerHTML = `<div class="grid"><form class="panel padded stack">正在读取预设…</form>
+    <aside class="stack"><div class="panel padded stack"><h2>${icon("user")}账号</h2>
+    <button></button></div><div class="panel padded stack info"></div></aside></div>`;
+  const form = $("form", root), info = $(".info", root), account = $("aside button", root);
+  app.updateIdentity = () => { account.textContent = app.loggedIn ? app.identity + " · 注销" : "扫码登录"; };
+  app.updateIdentity();
+  account.onclick = () => $("#account").click();
+  Promise.all([app.api.request("/settings"), app.api.request("/health").catch(() => ({}))])
+    .then(([data, health]) => {
+      const roots = data.roots || {};
+      const choices = Array.isArray(roots) ? Object.fromEntries(roots.map(r => typeof r === "string" ?
+        [r, r] : [r.root_id, r.path || r.root_id])) : roots;
+      info.innerHTML = `<h2>${icon("folder")}工作区</h2>` + describe({
+        "Home": data.home ?? app.boot.home, "已登记目录": choices, "隔离状态": data.isolation ?? data.isolated,
+        "SQLite": data.sqlite_version ?? health.sqlite_version, "引擎版本": data.engines ?? data.engine_versions,
+        "工作进程": health.worker_state, "FFmpeg": health.ffmpeg_available,
+      });
+      editor(app, form, choices, app.defaultPreset);
+    }).catch(err => feedback(form, errorText(err), true));
+}
