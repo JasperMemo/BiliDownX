@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from functools import cache
 from importlib.metadata import version
 from pathlib import Path
 from typing import Literal
@@ -23,13 +24,9 @@ from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from kilidown.adapters.auth import QRLogin
-from kilidown.adapters.bilibili import Bili
 from kilidown.adapters.downloaders import binary
-from kilidown.core.batch import MAX_FILE, MAX_ITEMS, Manifest, Selection, parse_manifest, source
-from kilidown.core.client import Client
-from kilidown.core.presets import describe, get_preset, presets, save_preset
+from kilidown.core.client import Client, vault_description
 from kilidown.core.spawner import FileLock
-from kilidown.core.template import configured_roots, home, within, workspace
 from kilidown.domain import TERMINAL, Failure, State, require
 from kilidown.schemas import DTO, Builtin, Overrides, Preset, Request, RequestKey
 
@@ -56,18 +53,39 @@ class Verification(DTO):
     incremental: bool = False
 
 
-class Batch(DTO):
-    manifest: Manifest | None = None
-    format: Literal["json", "jsonl", "yaml", "yml"] | None = None
-    content: str | None = None
-    idempotency_key: RequestKey | None = None
+@cache
+def _request_models():
+    from kilidown.core.batch import MAX_ITEMS, Manifest, Selection
+
+    class Batch(DTO):
+        manifest: Manifest | None = None
+        format: Literal["json", "jsonl", "yaml", "yml"] | None = None
+        content: str | None = None
+        idempotency_key: RequestKey | None = None
+
+    class Job(Request, Selection):
+        dry_run: StrictBool = False
+        max_items: int | None = Field(default=None, ge=1, le=MAX_ITEMS, strict=True)
+        audio_format: Literal["m4a", "mp3", "flac"] | None = None
+        audio_policy: Literal["copy", "transcode"] | None = None
+
+    return Batch, Job
 
 
-class Job(Request, Selection):
-    dry_run: StrictBool = False
-    max_items: int | None = Field(default=None, ge=1, le=MAX_ITEMS, strict=True)
-    audio_format: Literal["m4a", "mp3", "flac"] | None = None
-    audio_policy: Literal["copy", "transcode"] | None = None
+def __getattr__(name):
+    # Preserve module-level access without loading native storage at import time.
+    if name == "Bili":
+        from kilidown.adapters.bilibili import Bili
+
+        return Bili
+    if name == "MAX_FILE":
+        from kilidown.core.batch import MAX_FILE
+
+        return MAX_FILE
+    if name in ("Batch", "Job"):
+        batch, job = _request_models()
+        return batch if name == "Batch" else job
+    raise AttributeError(name)
 
 
 class SavePreset(Overrides):
@@ -88,6 +106,8 @@ class Login:
         self.session = None
 
     def start(self):
+        from kilidown.adapters.bilibili import Bili
+
         with self.lock:
             self.session = QRLogin(self.client.vault, Bili(self.client.store))
             self.session_id = secrets.token_urlsafe(24)
@@ -165,6 +185,10 @@ async def guard(request, call_next):
 def api(path, operation, model=None, *, query=False, method=None):
     """Validate JSON before running blocking SDK operations off the event loop."""
 
+    from kilidown.core.batch import MAX_FILE
+
+    Batch, _ = _request_models()
+
     async def endpoint(request):
         args = []
         if model:
@@ -190,6 +214,11 @@ def api(path, operation, model=None, *, query=False, method=None):
 
 
 def create_app(client=None, root=None):
+    from kilidown.core.batch import MAX_FILE, MAX_ITEMS, Manifest, Selection, parse_manifest, source
+    from kilidown.core.presets import describe, get_preset, presets, save_preset
+    from kilidown.core.template import configured_roots, home, within, workspace
+
+    Batch, Job = _request_models()
     client = client or Client()
     root = root or workspace() or Path.cwd()
     token = secrets.token_urlsafe(32)
@@ -220,7 +249,7 @@ def create_app(client=None, root=None):
         return {
             "home": str(home()),
             "roots": configured_roots(),
-            "isolation": "DPAPI / 当前用户，工作进程使用独立临时目录",
+            "isolation": f"{vault_description()}，工作进程使用独立临时目录",
             "sqlite_version": sqlite3.sqlite_version,
             "engines": {name: version(name) for name in ("yutto", "yt-dlp")},
         }

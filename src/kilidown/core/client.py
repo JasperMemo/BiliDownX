@@ -11,22 +11,44 @@ import time
 from importlib.metadata import version
 from pathlib import Path
 
-import pywintypes
-
 from kilidown.adapters.auth import Vault, identity
-from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
 from kilidown.core.asset_state import Verification, plan_assets
-from kilidown.core.presets import snapshot
 from kilidown.core.spawner import ensure_worker, managed
-from kilidown.core.template import home, local_environment, render, root_for, within
 from kilidown.domain import TERMINAL, Failure, normalize, require
+from kilidown.ports.processes import launch_options, windows
 from kilidown.schemas import Request
 
 
+def vault_description():
+    return "DPAPI + 受保护 DACL（当前用户）" if windows() else "非同步 Keychain（当前用户）"
+
+
+def _disk_free(root: Path):
+    # A new archive may not exist yet. Query its closest existing ancestor.
+    while True:
+        try:
+            return shutil.disk_usage(root).free
+        except FileNotFoundError:
+            if root == root.parent:
+                raise
+            root = root.parent
+
+
+def _worker_errors():
+    if windows():
+        import pywintypes
+
+        return OSError, Failure, pywintypes.error
+    return OSError, Failure
+
+
 def doctor():
+    vault = vault_description()
     from mcp.server.mcpserver import Context, MCPServer
 
     from kilidown.adapters.downloaders import binary
+    from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
+    from kilidown.core.template import home, local_environment, root_for
 
     require(safe_sqlite(), "SQLITE_UNSAFE", sqlite3.sqlite_version)
     store = Store()
@@ -53,7 +75,7 @@ def doctor():
                 capture_output=True,
                 timeout=15,
                 check=True,
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                **launch_options(),
             )
         except OSError, subprocess.SubprocessError:
             raise Failure("ENGINE_MISSING", name) from None
@@ -75,8 +97,8 @@ def doctor():
         "tools": binaries,
         "root": str(root),
         "home": str(home()),
-        "disk_free_bytes": shutil.disk_usage(root.anchor).free,
-        "vault": "DPAPI/current user",
+        "disk_free_bytes": _disk_free(root),
+        "vault": vault,
         "network": "direct",
         "in_host_job": managed(),
         "time_utc": time.time(),
@@ -108,6 +130,8 @@ class _ScanStore:
 
 
 def _archive_state(group, verification=None):
+    from kilidown.core.template import root_for
+
     first = group[0]
     try:
         reachable = root_for(first["root_id"]).is_dir()
@@ -141,7 +165,11 @@ def _path_preview(spec):
 
 class Client:
     def __init__(self, store=None, vault=None):
-        self.store = store or Store()
+        if store is None:
+            from kilidown.adapters.storage.sqlite_store import Store
+
+            store = Store()
+        self.store = store
         self.vault = vault or Vault()
         self.lock = threading.Lock()
         self._remote = None
@@ -158,6 +186,8 @@ class Client:
             return self._remote
 
     def auth_status(self, verify_remote=False):
+        from kilidown.core.template import root_for
+
         auth = self.vault.status()
         if verify_remote:
             s = identity(self.remote().nav())
@@ -173,7 +203,7 @@ class Client:
             "rate_limit_state": "circuit_open" if risk["hits"] else "normal",
             "cooldown_until": risk["cooldown_until"],
             "engines": {e: version(e) for e in ("yutto", "yt-dlp")},
-            "disk_free_bytes": shutil.disk_usage(root_for().anchor).free,
+            "disk_free_bytes": _disk_free(root_for()),
             "wbi_ready": bool(
                 self.store.one("SELECT 1 FROM cache WHERE name='wbi' AND expiry>?", (time.time(),))
             ),
@@ -181,6 +211,8 @@ class Client:
 
     def inspect(self, value, include_formats=True, *, include_pages=False):
         from kilidown.adapters.postprocess import metadata
+        from kilidown.core.presets import snapshot
+        from kilidown.core.template import render
 
         client = self.remote()
         if include_pages:
@@ -252,6 +284,8 @@ class Client:
         return result
 
     def request(self, request: Request, dry_run=False):
+        from kilidown.core.presets import snapshot
+
         request.checked()
         spec = snapshot(request)
         if dry_run:
@@ -298,7 +332,7 @@ class Client:
         if job["status"] not in TERMINAL | {"paused"}:
             try:
                 state = ensure_worker()
-            except OSError, Failure, pywintypes.error:
+            except _worker_errors():
                 state = "needs_resume"
         return {
             k: job[k] for k in ("job_id", "status", "idempotency_key", "accepted_inputs", "counts")
@@ -463,6 +497,8 @@ class Client:
 
 
 def authorized(asset):
+    from kilidown.core.template import root_for, within
+
     try:
         return bool(within(root_for(asset["root_id"]), Path(asset["abs_path"])))
     except OSError, Failure:
