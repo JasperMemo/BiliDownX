@@ -150,13 +150,40 @@ class Client:
         }
         if include_pages:
             result["cover"] = m.cover
+            result["inspected_part"] = {
+                "page": m.p_index,
+                "cid": m.cid,
+                "title": m.p_title,
+                "explicit": bool(page),
+            }
             result["pages"] = [
                 {"part": p.get("part", ""), "duration": p.get("duration")} for p in info["pages"]
             ]
         if include_formats:
-            formats = client.formats(m)
+            formats = client.formats(m).copy()
             tracks = formats.pop("tracks")
-            result.update(formats, available_codecs=sorted({t["codecs"] for t in tracks if t["codecs"]}))
+            result.update(
+                formats, available_codecs=sorted({t["codecs"] for t in tracks if t.get("codecs")})
+            )
+            if include_pages:
+                # Only expose descriptive fields from the existing response, never stream URLs.
+                fields = (
+                    "type",
+                    "id",
+                    "codecs",
+                    "width",
+                    "height",
+                    "bandwidth",
+                    "frame_rate",
+                    "dynamic_range",
+                    "size_bytes",
+                    "average_total_bitrate",
+                )
+                result["tracks"] = [
+                    {key: track[key] for key in fields if track.get(key)}
+                    for track in tracks
+                    if track.get("type") in ("video", "audio")
+                ]
             try:
                 result["available_subtitle_langs"] = [s["lan"] for s in client.languages(m)]
             except Failure as e:
@@ -171,6 +198,8 @@ class Client:
         if dry_run:
             return {
                 "status": "dry_run",
+                "accepted_inputs": len(request.inputs),
+                "resolution_complete": False,
                 "inputs": request.inputs,
                 "preset": request.preset,
                 "root_id": spec["root_id"],
