@@ -15,7 +15,7 @@ from pathlib import Path
 
 import win32job
 
-from kilidown.core.template import within
+from kilidown.core.template import local_environment, within
 from kilidown.domain import Capabilities, Failure, digest, require
 from kilidown.schemas import PRESETS
 
@@ -58,6 +58,7 @@ def run_tree(argv, work, tick, store):
             "COMSPEC",
         }
     }
+    env.update(local_environment())
     env.update(
         PATH=os.pathsep.join(
             [
@@ -74,7 +75,7 @@ def run_tree(argv, work, tick, store):
     # Gate execution until the kill-on-close job owns the complete engine tree.
     gate = "import sys,subprocess;sys.exit(subprocess.call(sys.argv[1:],stdin=subprocess.DEVNULL) if sys.stdin.buffer.read(1)==b'1' else 1)"
     proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", gate, *argv],
+        [sys.executable, "-B", "-I", "-c", gate, *argv],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -165,7 +166,14 @@ class Engine:
         with self.vault.credentials(self.name, cookies) as path:
             args = self.argv(media, work, preset, path)
             if self.name == "yutto":
-                args = [sys.executable, "-I", "-m", "kilidown.adapters.downloaders.yutto_cli", *args[1:]]
+                args = [
+                    sys.executable,
+                    "-B",
+                    "-I",
+                    "-m",
+                    "kilidown.adapters.downloaders.yutto_cli",
+                    *args[1:],
+                ]
             run_tree(args, work, tick, self.store)
         require(within(work, result).is_file(), "VERIFY", "Missing expected media output")
         with complete.open("x") as f:

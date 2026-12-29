@@ -15,7 +15,7 @@
 | MCP / Pydantic | 官方 **`mcp 2.4.1`**（`MCPServer`, `Context`）+ `pydantic 2.14.4` |
 | 下载内核（隔离于 `.venv`） | `yutto 2.3.1` + `yt-dlp 2026.12.12` |
 | 媒体工具 | `C:\ffmpeg\bin\ffmpeg.exe` & `ffprobe.exe`（`9.1-full_build`） |
-| 本机数据与输出目录 | 状态/凭据/日志：`C:\Users\Jasper\.kilidown`；默认媒体归档根：`C:\Users\Jasper\Videos\Kilidown` |
+| 本机数据与输出目录 | 工作区根下的 `.kilidown/` 存状态和凭据，`.kilidown-output/` 存媒体，`.kilidown-tmp/pytest/` 存测试数据。显式 `KILIDOWN_HOME` 和本地 `config.toml` 的 `[roots]` 优先。旧用户目录账本与凭据不会自动迁入。 |
 | 参考历史源码（工作区外） | `D:\Bilidown_src`（`iuroc-bilidown`、`bilidown-reborn`、`bilidown-web` 及两版 `app.asar` 解包） |
 
 ---

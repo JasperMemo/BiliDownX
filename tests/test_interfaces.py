@@ -4,8 +4,9 @@ import sys
 
 import pytest
 from mcp import Client, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
-from kilidown.core.template import home
+from kilidown.core.template import home, local_environment
 
 
 def cli(*args, code=0):
@@ -52,10 +53,12 @@ def test_jsonl_and_lookups(store):
 async def test_real_stdio(mode):
     params = StdioServerParameters(
         command=sys.executable,
-        args=["-I", "-m", "kilidown", "mcp", "serve"],
-        env={"KILIDOWN_HOME": str(home())},
+        args=["-B", "-I", "-m", "kilidown", "mcp", "serve"],
+        env={**local_environment(), "KILIDOWN_HOME": str(home())},
     )
-    async with Client(params, mode=mode, read_timeout_seconds=15) as server:
+    async with Client(
+        stdio_client(params, errlog=sys.__stderr__), mode=mode, read_timeout_seconds=15
+    ) as server:
         tools = (await server.list_tools()).tools
         assert len(tools) == 8 and all(
             t.output_schema and not t.input_schema["additionalProperties"] for t in tools

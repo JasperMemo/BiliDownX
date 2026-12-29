@@ -8,4 +8,5 @@ build/
 dist/
 .kilidown/
 .kilidown-tmp/
+.kilidown-output/
 *.egg-info/

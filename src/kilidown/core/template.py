@@ -4,6 +4,7 @@ import stat
 import string
 import tomllib
 from datetime import date
+from functools import lru_cache
 from pathlib import Path
 
 import win32con
@@ -12,8 +13,51 @@ import win32file
 from kilidown.domain import Failure, Media, require
 
 
+@lru_cache(maxsize=8)
+def _find_workspace(start: Path):
+    for root in [start, *start.parents]:
+        cfg = root / "pyproject.toml"
+        if cfg.is_file():
+            try:
+                if (
+                    tomllib.loads(cfg.read_text("utf-8-sig")).get("project", {}).get("name")
+                    == "kilidown"
+                ):
+                    return root
+            except OSError, ValueError, AttributeError:
+                continue
+    return None
+
+
+def workspace():
+    return _find_workspace(Path(__file__).resolve().parent) or _find_workspace(Path.cwd())
+
+
 def home():
-    return Path(os.environ.get("KILIDOWN_HOME", Path.home() / ".kilidown")).absolute()
+    explicit = os.environ.get("KILIDOWN_HOME")
+    if explicit:
+        return Path(explicit).expanduser().absolute()
+    return (workspace() or Path.cwd()) / ".kilidown"
+
+
+def local_environment():
+    """Private process temp and user caches for the worker and transfer tools."""
+    temp = within(home(), home() / "tmp")
+    temp.mkdir(parents=True, exist_ok=True)
+    return {
+        name: str(temp)
+        for name in (
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CACHE_HOME",
+            "XDG_CONFIG_HOME",
+            "HOME",
+            "USERPROFILE",
+        )
+    } | {"PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def within(root: Path, p: Path):
@@ -40,14 +84,21 @@ def within(root: Path, p: Path):
     return p
 
 
-def root_for(root_id="default"):
+def configured_roots():
     cfg = home() / "config.toml"
-    roots = {"default": str(Path.home() / "Videos" / "Kilidown")}
+    roots = {"default": str((workspace() or home().parent) / ".kilidown-output")}
     if cfg.exists():
         try:
-            roots.update(tomllib.loads(within(home(), cfg).read_text("utf-8-sig")).get("roots", {}))
+            configured = tomllib.loads(within(home(), cfg).read_text("utf-8-sig")).get("roots", {})
+            require(isinstance(configured, dict), "PATH_INVALID")
+            roots.update(configured)
         except ValueError, TypeError:
             raise Failure("PATH_INVALID") from None
+    return roots
+
+
+def root_for(root_id="default"):
+    roots = configured_roots()
     require(root_id in roots and isinstance(roots[root_id], str), "PATH_INVALID")
     root = Path(roots[root_id]).expanduser()
     require(

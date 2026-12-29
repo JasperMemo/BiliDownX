@@ -11,7 +11,7 @@ import win32con
 import win32file
 import win32job
 
-from kilidown.core.template import home, within
+from kilidown.core.template import home, local_environment, within
 from kilidown.domain import Failure
 
 
@@ -92,10 +92,11 @@ def ensure_worker():
                 "WINDIR",
             }
         }
+        env.update(local_environment())
         env["KILIDOWN_HOME"] = str(home())
         try:
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-m", "kilidown.core.worker"],
+                [sys.executable, "-B", "-I", "-m", "kilidown.core.worker"],
                 env=env,
                 cwd=home(),
                 stdin=subprocess.DEVNULL,

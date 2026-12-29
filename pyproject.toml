@@ -30,7 +30,12 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = ["pytest>=9", "pytest-asyncio>=1", "ruff>=0.14"]
 
+[tool.uv]
+cache-dir = ".kilidown-tmp/uv-cache"
+
 [tool.pytest.ini_options]
+# fd capture opens TemporaryFile before conftest.py can redirect the process temp directory.
+addopts = "--basetemp=.kilidown-tmp/pytest --capture=sys"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"

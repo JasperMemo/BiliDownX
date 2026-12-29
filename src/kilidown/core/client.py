@@ -1,6 +1,7 @@
 """The same application operations back both CLI and MCP."""
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -16,7 +17,7 @@ from kilidown.adapters.auth import Vault, identity
 from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
 from kilidown.core.presets import snapshot
 from kilidown.core.spawner import ensure_worker, managed
-from kilidown.core.template import home, root_for, within
+from kilidown.core.template import home, local_environment, root_for, within
 from kilidown.domain import TERMINAL, Failure, normalize, require
 from kilidown.schemas import Request
 
@@ -35,6 +36,7 @@ def doctor():
             # Do not pick up a user configuration in a health check.
             args = [
                 sys.executable,
+                "-B",
                 "-I",
                 "-c",
                 "import yutto._core; from importlib.metadata import version; print(version('yutto'))",
@@ -45,6 +47,7 @@ def doctor():
             output = subprocess.run(
                 args,
                 cwd=home(),
+                env={**os.environ, **local_environment()},
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=15,
