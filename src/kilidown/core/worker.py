@@ -80,7 +80,7 @@ class Worker:
         from kilidown.adapters.postprocess import Sidecars, commit, manifest, metadata, verified
 
         spec = t["spec"]
-        if t["phase"] == "publishing":
+        if t["phase"] == "publishing" and spec.get("mode") != "repair":
             commit(self.store, t, json.loads(t["manifest"]))
             return
         stage_dir = None
@@ -108,6 +108,18 @@ class Worker:
                 t["generation"] == self.vault.session()["generation"], "AUTH_EXPIRED", "Account changed"
             )
 
+        if spec.get("mode") == "repair":
+            from kilidown.core.repair import execute_repair
+
+            def repair_client():
+                auth = self.vault.session()
+                require(t["generation"] == auth["generation"], "AUTH_EXPIRED")
+                return self.session(auth)
+
+            if t["phase"] != "publishing":
+                tick("verifying")
+            execute_repair(self.store, t, repair_client, tick)
+            return
         tick("resolving")
         auth = self.vault.session()
         require(t["generation"] == auth["generation"], "AUTH_EXPIRED")
