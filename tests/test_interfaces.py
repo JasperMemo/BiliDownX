@@ -3,10 +3,6 @@ import subprocess
 import sys
 
 import pytest
-from mcp import Client, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
-from kilidown.core.template import home, local_environment
 
 
 def cli(*args, code=0):
@@ -26,6 +22,7 @@ def test_cli():
         and result["mcp"] == "2.4.1"
         and result["tools"]["yutto"]["version"] == "2.3.1"
     )
+    assert ("DPAPI" if sys.platform == "win32" else "Keychain") in result["vault"]
     assert result["tools"]["yt-dlp"]["version"] == "2026.12.12"
     assert len(cli("presets", "list", "--json")["data"]["presets"]) == 4
     assert (
@@ -51,6 +48,11 @@ def test_jsonl_and_lookups(store):
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
 async def test_real_stdio(mode):
+    from mcp import Client, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    from kilidown.core.template import home, local_environment
+
     params = StdioServerParameters(
         command=sys.executable,
         args=["-B", "-I", "-m", "kilidown", "mcp", "serve"],
@@ -81,7 +83,7 @@ async def test_real_stdio(mode):
         assert bad.is_error
         assert (
             await server.call_tool(
-                "download_media", {"input": "AV1", "output_root": "C:/", "dry_run": True}
+                "download_media", {"input": "AV1", "output_root": str(home()), "dry_run": True}
             )
         ).is_error
         assert (await server.call_tool("get_job_status", {"recent": True})).structured_content[
@@ -93,6 +95,8 @@ async def test_real_stdio(mode):
 
 
 async def test_mcp_wait_timeout(client):
+    from mcp import Client
+
     from kilidown.entrypoints.mcp import build
 
     server = build(client)

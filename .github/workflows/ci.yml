@@ -101,12 +101,14 @@ jobs:
       - if: runner.os == 'macOS'
         run: uv run --locked pytest --noconftest -q tests/test_packaging_config.py
 
+  # M1–M5 source contracts ready for integration. Keep this gate closed until
+  # both native macOS runners pass full collection, pytest -q -ra, doctor and smoke tests.
   native-ready:
     needs: checks
     if: always()
     runs-on: macos-15
     steps:
-      - name: Block release until M5 enables full native tests on both Macs
+      - name: M1–M5 source ready / awaiting native macOS evidence
         run: |
-          echo "::error::macOS port incomplete. Native collection and smoke evidence required."
+          echo "::error::Missing native macOS arm64 and x64 test, doctor and smoke evidence."
           exit 1
