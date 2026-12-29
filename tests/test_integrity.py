@@ -293,3 +293,30 @@ async def test_zero_progress_token_real_stdio(store):
             except TimeoutError:
                 p.kill()
                 await p.wait()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_descriptor_rechecked_even_on_cache_hit(client, sidecar, monkeypatch, cached):
+    from kilidown.core import integrity
+
+    if cached:
+        assert client.verify()["valid"]
+    replacement = sidecar.with_name("other.json")
+    replacement.write_bytes(sidecar.read_bytes())
+    original = os.fstat
+    calls = 0
+
+    def changed(fd):
+        nonlocal calls
+        info = original(fd)
+        if info.st_ino == sidecar.stat().st_ino:
+            calls += 1
+            if calls == 2:
+                return replacement.stat()
+        return info
+
+    monkeypatch.setattr(integrity.os, "fstat", changed)
+    result = client.verify(incremental=True)
+    assert result["reused"] == 0
+    assert result["diagnostics"][0]["reason"] == "CHANGED_DURING_SCAN"
+    assert not client.store.rows("SELECT * FROM cache WHERE name LIKE 'verify:%'")

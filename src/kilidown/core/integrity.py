@@ -1,22 +1,22 @@
 """Read-only archive checks with a separate, expendable cache of successful observations."""
 
+import hashlib
 import json
+import os
 import stat
+import sys
 import time
 from pathlib import Path
 
-import pywintypes
-import win32con
-import win32file
-
-from kilidown.adapters.downloaders import probe
-from kilidown.adapters.postprocess import fingerprint
+from kilidown.adapters.postprocess import file_state, open_read
 from kilidown.core.template import root_for, within
 from kilidown.domain import Failure, digest, require
 
 
 def check_stream(path, row):
     """Check the actual file against the saved probe, independent of today's preset."""
+    from kilidown.adapters.downloaders import probe
+
     expected = json.loads(row["probe"])
     video = row["kind"] == "video"
     if video:
@@ -31,25 +31,32 @@ def check_stream(path, row):
             require(actual[field] == expected[field], "VERIFY")
 
 
-def _stamp(path, handle, row, deep):
-    st = path.lstat()
-    require(
-        stat.S_ISREG(st.st_mode)
-        and st.st_nlink == 1
-        and not st.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT,
-        "PATH_INVALID",
-    )
-    # On Windows st_ctime historically means creation time. ChangeTime also catches
-    # edits that preserve size and restore mtime. Include file ID and the ledger hash.
-    change = win32file.GetFileInformationByHandleEx(handle, win32file.FileBasicInfo)["ChangeTime"]
+def _change_time(handle):
+    # FILE_BASIC_INFO.ChangeTime in 100 ns ticks. Conversion to datetime loses precision.
+    import ctypes
+
+    info = (ctypes.c_int64 * 5)()
+    get_info = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
+    if not get_info(ctypes.c_void_p(int(handle)), 0, ctypes.byref(info), ctypes.sizeof(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return info[3]
+
+
+def _stamp(path, handle, row, deep, *, state=None):
+    if state is None:
+        state = file_state(path.lstat())
+    if sys.platform == "win32":
+        # Relocation also calls this with a locked native handle.
+        change = _change_time(handle)
+    elif sys.platform == "darwin":
+        change = state[-1]
+    else:
+        raise Failure("PATH_INVALID")
     return digest(
         [
             str(path),
-            st.st_dev,
-            st.st_ino,
-            st.st_size,
-            st.st_mtime_ns,
-            change.isoformat(),
+            state,
+            change,
             row["sha256"],
             row["bytes"],
             row["kind"],
@@ -60,39 +67,47 @@ def _stamp(path, handle, row, deep):
 
 
 def inspect_file(row, cached, deep, report):
-    path = within(root_for(row["root_id"]), Path(row["abs_path"]))
+    root = root_for(row["root_id"])
+    path = within(root, Path(row["abs_path"]))
     info = path.lstat()
     require(stat.S_ISREG(info.st_mode), "NOT_FILE")
     require(info.st_size > 0, "EMPTY")
     require(info.st_size == row["bytes"], "SIZE_MISMATCH")
     require(row["sha256"], "HASH_MISSING")
-    # Deny concurrent writes and renames for the entire read (including FFprobe).
-    handle = win32file.CreateFile(
-        str(path),
-        win32con.GENERIC_READ,
-        win32con.FILE_SHARE_READ,
-        None,
-        win32con.OPEN_EXISTING,
-        stat.FILE_ATTRIBUTE_NORMAL,
-        None,
-    )
-    try:
-        before = _stamp(path, handle, row, deep)
+    initial = file_state(info)
+    with open(path, "rb", opener=open_read) as stream:
+        fd = stream.fileno()
+        handle = fd
+        if sys.platform == "win32":
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(fd)
+
+        def snapshot():
+            require(
+                initial == file_state(os.fstat(fd)) == file_state(within(root, path).lstat()),
+                "CHANGED_DURING_SCAN",
+            )
+            return _stamp(path, handle, row, deep, state=initial)
+
+        before = snapshot()
         if before == cached:
+            require(before == snapshot(), "CHANGED_DURING_SCAN")
             report["reused"] += 1
             return before
+
         report["hashed"] += 1
-        require(fingerprint(path) == row["sha256"], "HASH_MISMATCH")
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        require(before == snapshot(), "CHANGED_DURING_SCAN")
+        require(actual == row["sha256"], "HASH_MISMATCH")
         if deep:
             report["probed"] += 1
             try:
                 check_stream(path, row)
             except (Failure, KeyError, ValueError, TypeError, AttributeError) as e:
                 raise Failure("STREAM_INVALID") from e
-        require(before == _stamp(path, handle, row, deep), "CHANGED_DURING_SCAN")
+            require(before == snapshot(), "CHANGED_DURING_SCAN")
         return before
-    finally:
-        handle.Close()
 
 
 def verify_library(store, ref=None, *, deep=False, incremental=False):
@@ -140,7 +155,7 @@ def verify_library(store, ref=None, *, deep=False, incremental=False):
                 continue
             except FileNotFoundError:
                 reason = "MISSING"
-            except OSError, pywintypes.error:
+            except OSError:
                 reason = "IO_ERROR"
             except Failure as exc:
                 reason = exc.code
