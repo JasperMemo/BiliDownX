@@ -35,7 +35,7 @@ function status(info, code) {
 }
 const api = new Client(globalThis.fetch, status);
 api.cooling = () => Date.now() < until;
-const app = { api, show, refreshAccount, refreshPresets };
+const app = { api, show, refreshAccount, refreshPresets, pendingJobs: new Set() };
 const account = $("#account"), login = $("#login"), renew = $("#renew");
 let qrSession = 0, pollTimer;
 function stopQR() {
