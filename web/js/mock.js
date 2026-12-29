@@ -55,7 +55,7 @@ export function createMock() {
     const [route, search] = path.split("?"), query = new URLSearchParams(search);
     switch (route) {
       case "/bootstrap": return { version: "demo", home: "D:/Kilidown", default_root: "default" };
-      case "/health": return { worker_state: "演示", ffmpeg_available: false };
+      case "/health": return { status: "ok", worker_state: "演示", ffmpeg_available: false };
       case "/settings": return { roots: { default: "D:/Archive" }, isolation: "内存演示" };
       case "/auth/status": return { logged_in, username_masked: logged_in ? "远***像" : null };
       case "/auth/logout": logged_in = false; return {};
