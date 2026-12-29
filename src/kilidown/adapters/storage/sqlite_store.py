@@ -260,6 +260,11 @@ class Store:
     def claim(self, owner):
         now = time.time()
         with self.tx() as c:
+            # Retry delays cannot exceed the circuit maximum, including after sleep or a clock reset.
+            c.execute(
+                "UPDATE job_inputs SET next_retry=? WHERE status IN ('queued','retry_wait') AND next_retry>?",
+                (now + 900, now + 900),
+            )
             row = asdict(
                 c.execute(
                     """SELECT i.*,j.generation,j.spec,p.phase,p.manifest FROM job_inputs i JOIN jobs j USING(job_id)
@@ -431,11 +436,20 @@ class Store:
             r = c.execute("SELECT * FROM rate_limit_state").fetchone()
             if not r["hits"]:
                 return False
-            wait = max(r["cooldown_until"], r["probe_until"]) - now
-            if wait > 0:
-                raise Failure(r["code"], "Bilibili cooldown", math.ceil(wait))
-            c.execute("UPDATE rate_limit_state SET probe_owner=?,probe_until=?", (owner, now + 45))
-            return True
+            # A backwards wall-clock jump must neither release the circuit nor
+            # strand the queue for the whole clock offset. Rebase an impossible
+            # future deadline once under the same lock as probe acquisition.
+            cooldown = min(r["cooldown_until"], now + 900)
+            probe = min(r["probe_until"], now + 45)
+            if (cooldown, probe) != (r["cooldown_until"], r["probe_until"]):
+                c.execute(
+                    "UPDATE rate_limit_state SET cooldown_until=?,probe_until=?", (cooldown, probe)
+                )
+            wait = max(cooldown, probe) - now
+            if wait <= 0:
+                c.execute("UPDATE rate_limit_state SET probe_owner=?,probe_until=?", (owner, now + 45))
+                return True
+        raise Failure(r["code"], "Bilibili cooldown", math.ceil(wait))
 
     def probe_ok(self, owner):
         with self.tx() as c:

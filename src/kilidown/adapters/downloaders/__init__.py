@@ -317,22 +317,25 @@ def checkpoint(base, media, preset, engine, formats):
     return work
 
 
-def probe(path, preset, duration=0, *, audio_codec="aac"):
+def probe(path, preset, duration=0, *, audio_codec="aac", deep=False):
     try:
         data = subprocess.run(
             [
                 binary("ffprobe"),
                 "-v",
                 "error",
+                "-protocol_whitelist",
+                "file",
+                *(["-count_packets"] if deep else []),
                 "-show_entries",
-                "stream=codec_type,width,height,codec_name:format=duration,format_name",
+                "stream=codec_type,width,height,codec_name,nb_read_packets:format=duration,format_name",
                 "-of",
                 "json",
                 str(path),
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            timeout=30,
+            timeout=600 if deep else 30,
             check=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -340,6 +343,10 @@ def probe(path, preset, duration=0, *, audio_codec="aac"):
         streams = obj["streams"]
         audio = next(s for s in streams if s["codec_type"] == "audio")
         video = next((s for s in streams if s["codec_type"] == "video"), {})
+        if deep:
+            require(not data.stderr.strip() and int(audio.get("nb_read_packets", "0")) > 0, "VERIFY")
+            if video:
+                require(int(video.get("nb_read_packets", "0")) > 0, "VERIFY")
         length = float(obj["format"]["duration"])
         require(
             math.isfinite(length)

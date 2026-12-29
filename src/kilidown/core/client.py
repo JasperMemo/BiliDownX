@@ -253,6 +253,11 @@ class Client:
                 j["assets"] = j["items"][0]["assets"]
         return j
 
+    def verify(self, ref=None, *, deep=False, incremental=False):
+        from kilidown.core.integrity import verify_library
+
+        return verify_library(self.store, ref, deep=deep, incremental=incremental)
+
     def library(
         self,
         query=None,

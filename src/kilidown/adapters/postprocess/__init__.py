@@ -235,6 +235,8 @@ def commit(store, task, plan, inject=None):
         if src.exists():
             require(not dst.exists(), "ALREADY_EXISTS")
             require(fingerprint(src) == a["sha256"], "VERIFY")
+            # Hashing a large file can outlive the lease. Fence again immediately before publication.
+            store.tick(task, "publishing", committing=True)
             try:
                 within(root, src).rename(within(root, dst))
             except FileExistsError:

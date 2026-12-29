@@ -84,6 +84,14 @@ def parse(args):
                     sub.add_argument("ref")
                 if op == "verify":
                     sub.add_argument("ref", nargs="?")
+                    sub.add_argument(
+                        "--incremental",
+                        action="store_true",
+                        help="Reuse successful checks on unchanged files for up to 24 hours",
+                    )
+                    sub.add_argument(
+                        "--deep", action="store_true", help="Also read media packets with FFprobe"
+                    )
                 if op == "list":
                     for field in ["query", "uploader", "bvid", "archive-id", "root-id", "asset-kind"]:
                         sub.add_argument("--" + field)
@@ -314,15 +322,7 @@ def dispatch(a, stream, start):
             return client.library(
                 a.query, a.uploader, a.bvid, a.asset_kind, a.archive_id, a.root_id, a.limit, a.cursor
             )
-        from kilidown.adapters.postprocess import verified
-
-        assets = (
-            client.summary(a.ref)["assets"]
-            if a.ref
-            else client.store.rows("SELECT * FROM downloaded_assets")
-        )
-        damaged = [r["asset_id"] for r in assets if not verified(r)]
-        return {"checked": len(assets), "invalid_asset_ids": damaged, "valid": not damaged}
+        return client.verify(a.ref, deep=a.deep, incremental=a.incremental)
     raise Failure("INVALID_INPUT")
 
 

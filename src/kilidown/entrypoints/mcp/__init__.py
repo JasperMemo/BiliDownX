@@ -243,8 +243,16 @@ def build(client=None):
         root_id: str | None = None,
         limit: Page = 20,
         cursor: int = 0,
+        verify: bool = False,
+        deep: bool = False,
+        incremental: bool = False,
     ) -> Response:
-        """Search indexed archives and obtain precise asset and transcript URIs."""
+        """List archives. Set verify=true for an integrity report, optionally scoped by archive_id or bvid."""
+        if verify or deep or incremental:
+            require(
+                not any((query, uploader, asset_kind, root_id, cursor)) and not (archive_id and bvid)
+            )
+            return await invoke(lambda: c.verify(archive_id or bvid, deep=deep, incremental=incremental))
         return await invoke(
             c.library, query, uploader, bvid, asset_kind, archive_id, root_id, limit, cursor
         )

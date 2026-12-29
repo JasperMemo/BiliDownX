@@ -117,6 +117,15 @@ class Result(DTO):
     naming_template: str | None = None
     preview: str | None = None
     effective: dict[str, Any] | None = None
+    valid: bool | None = None
+    checked: int | None = None
+    hashed: int | None = None
+    reused: int | None = None
+    probed: int | None = None
+    invalid_asset_ids: list[str] | None = None
+    diagnostics: list[dict] | None = None
+    deep: bool | None = None
+    incremental: bool | None = None
     max_items: int | None = None
     source_kinds: list[str] | None = None
     canonical_url: str | None = None
