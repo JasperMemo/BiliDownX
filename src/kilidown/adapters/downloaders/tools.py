@@ -134,12 +134,14 @@ def _query(path, option):
 
 def _preflight(paths, slot):
     builds = []
+    versions = {}
     for name, path in paths.items():
         report = _query(path, "-version")
         version = re.match(rf"{name} version (\S+)", report)
         config = re.search(r"^configuration:\s*(.*)$", report, re.MULTILINE)
         require(version and re.match(r"n?\d+\.\d+", version[1]) and config, "FFMPEG_VERSION")
         builds.append((version[1], config[1].strip()))
+        versions[name] = report.splitlines()[0]
     require(builds[0] == builds[1], "FFMPEG_VERSION")
     if slot:
         require(builds[0] == (slot["version"], slot["configuration"]), "FFMPEG_VERSION")
@@ -153,6 +155,7 @@ def _preflight(paths, slot):
                 if flag in flags:
                     available.update(names.split(","))
             require(required <= available, "FFMPEG_CAPABILITY", name)
+    return versions
 
 
 def _configured_directory():
@@ -167,6 +170,12 @@ def _configured_directory():
 
 
 def resolve_tools():
+    paths, _ = resolve_tools_with_versions()
+    return paths
+
+
+def resolve_tools_with_versions():
+    """Return the validated pair and the version lines from this preflight."""
     lock = read_lock()
     target = TARGETS.get((sys.platform, platform.machine().lower()))
     require(target, "FFMPEG_ARCH")
@@ -209,8 +218,8 @@ def resolve_tools():
                     )
                     stream.seek(0)
                 _check_architecture(stream, target)
-        _preflight(paths, slot if slot["status"] == "verified" else None)
-        return paths
+        versions = _preflight(paths, slot if slot["status"] == "verified" else None)
+        return paths, versions
     except OSError, ValueError:
         raise Failure("PATH_INVALID") from None
 
