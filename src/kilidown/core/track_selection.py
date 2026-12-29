@@ -1,7 +1,8 @@
 """Pure planning for server-owned snapshots and already inspected DASH options."""
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass
-from typing import Iterable, Literal
+from typing import Literal
 
 from kilidown.adapters.downloaders.capabilities import capabilities_for
 from kilidown.core.track_options import Target, TrackOption, select_tracks
@@ -85,7 +86,9 @@ def plan_tracks(
 
     fingerprint = digest(
         {
-            "selection": snapshot.model_dump(mode="json", exclude={"resume_fingerprint"}),
+            "selection": snapshot.model_dump(
+                mode="json", exclude={"resume_fingerprint", "observed_range"}
+            ),
             "engine": engine,
             "version": version,
             "video": asdict(video),
@@ -97,5 +100,14 @@ def plan_tracks(
         resume_fingerprint != fingerprint or snapshot.resume_fingerprint != fingerprint
     ):
         raise TrackSelectionBlocked("Resume fingerprint mismatch")
-    bound = snapshot.model_copy(update={"resume_fingerprint": fingerprint})
+    # A choice made without a range filter can still lose observed HDR on refresh.
+    if snapshot.dynamic_range is None and snapshot.observed_range not in (
+        None,
+        "SDR",
+        video.dynamic_range,
+    ):
+        raise TrackSelectionBlocked("Refresh would lose previously observed HDR")
+    bound = snapshot.model_copy(
+        update={"resume_fingerprint": fingerprint, "observed_range": video.dynamic_range}
+    )
     return TrackPlan(engine, version, bound, video, audio, selection.losses, transcode_to)

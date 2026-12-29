@@ -152,15 +152,16 @@ class Result(DTO):
         return cls.model_validate(obj)
 
 
+DynamicRange = Literal["SDR", "HDR", "HDR10", "HDR10+", "HLG", "PQ", "DV", "Dolby Vision"]
+
+
 class TrackConstraints(DTO):
     model_config = ConfigDict(frozen=True, strict=True)
 
     codec: Literal["AVC", "HEVC", "AV1"] | None = None
     height: int | None = Field(default=None, gt=0)
     fps: str | None = Field(default=None, pattern=r"^[0-9]{1,10}(?:[./][0-9]{1,10})?$")
-    dynamic_range: Literal["SDR", "HDR", "HDR10", "HDR10+", "HLG", "PQ", "DV", "Dolby Vision"] | None = (
-        None
-    )
+    dynamic_range: DynamicRange | None = None
     audio_codec: Literal["AAC", "FLAC", "E-AC-3", "AC-3", "Opus"] | None = None
     audio_id: int | None = Field(default=None, gt=0)
 
@@ -183,6 +184,7 @@ class TrackSelectionSnapshot(TrackConstraints):
     strict: bool = True
     confirmed_fallbacks: tuple[TrackConstraints, ...] = Field(default=(), strict=False)
     allow_transcode: bool = False
+    observed_range: DynamicRange | None = None
     resume_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @model_validator(mode="after")
