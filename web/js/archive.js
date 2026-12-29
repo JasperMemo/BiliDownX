@@ -1,20 +1,50 @@
 import { preview, validatePreset } from "./model.js";
-import { $, $$, assetBadges, assetFields, badge, busy, empty, errorText, esc, feedback, icon,
+import { $, $$, assetBadges, assetFields, assetStatus, badge, busy, empty, errorText, esc, feedback, icon,
   options, pager, presetLabel, readAssets, toast } from "./ui.js";
 
-const healthLabels = { healthy: "健康", ok: "健康", missing: "缺失", damaged: "损坏", corrupt: "损坏" };
-function entry(row) {
-  const assets = row.assets || [];
-  const probe = assets.find(a => ["video", "audio"].includes(a.kind))?.probe || row.probe || {};
+function checkedTime(seconds) {
+  return seconds ? "核验于 " + new Date(seconds * 1000).toLocaleString("zh-CN") : "";
+}
+function entry(row, scan) {
+  const assets = (row.assets || []).map(asset => {
+    const result = scan?.assets.get(asset.asset_id);
+    if (!result || result.created !== asset.created) return asset;
+    const state = asset.state === "inaccessible" ? asset.state : result.state;
+    return { ...asset, ...result, state };
+  });
+  const media = assets.find(a => ["video", "audio"].includes(a.kind));
+  const probe = media?.probe || row.probe || {};
   const quality = probe.quality || (probe.height ? probe.height + "p" : "画质未知");
   const codec = probe.codec || probe.video_codec || probe.audio_codec || "编码未知";
-  const state = row.health || row.verify_status;
+  const when = assets.find(a => a.checked_at)?.checked_at;
+  const issues = new Set(assets.filter(a => a.state && !["verified", "unverified"].includes(a.state)));
+  let status = badge("暂无已登记资产");
+  if (issues.size) status = badge("异常 " + issues.size, "bad");
+  else if (assets.some(a => a.state !== "verified")) status = badge("已记录·待核验");
+  else if (assets.length) status = badge("已登记资产核验通过", "green");
   return `<article class="panel padded stack">
     <div class="between wrap"><h2>${esc(row.title || row.bvid)}</h2>
-      ${badge(healthLabels[state] || "未巡检", ["healthy", "ok"].includes(state) ? "green" : "")}</div>
-    <div class="meta">${esc(row.uploader)} · ${esc(quality)} · ${esc(codec)}</div>
-    <div class="tags">${assetBadges(assets)}</div>
-    ${assets.map(a => `<code>${esc(a.abs_path)}</code>`).join("")}</article>`;
+      ${status}</div>
+    <div class="meta">${esc([row.uploader, media?.kind === "video" && quality, media && codec,
+      checkedTime(when)].filter(Boolean).join(" · "))}</div>
+    <code>${esc(row.archive_id)}</code>
+    ${assets.map(a => `<div><div class="tags">${badge((a.primary ?? (a === media)) ? "主件" : "附件")}${assetBadges([a])}
+      ${esc([a.lang, a.format].filter(Boolean).join(" · "))}
+      ${badge(assetStatus(a.state, a.diagnostic), issues.has(a) ? "bad" : "")}</div>
+      <code>${esc(a.abs_path)}</code></div>`).join("")}</article>`;
+}
+function renderReport(result, scans) {
+  if (result.checked === 0) return '<div class="notice">暂无已登记资产可供核验。</div>';
+  const issues = result.diagnostics || result.issues || [];
+  const counts = result.checked == null ? "" :
+    `已检查 ${esc(result.checked)} · 哈希核验 ${esc(result.hashed)} · 流检查 ${esc(result.probed)} · `;
+  return `<div class="notice">全库已登记资产 · ${esc(checkedTime(result.checked_at))}
+    ${counts}检查复用 ${esc(result.reused ?? result.skipped ?? 0)} · 异常 ${issues.length}
+    ${issues.map(i => {
+      const asset = scans.get(i.archive_id)?.assets.get(i.asset_id);
+      return `<div class="bad">${esc(i.archive_id)} ${assetBadges([i.kind || asset?.kind || "资产"])}
+        ${esc(i.asset_id || i.abs_path)} · ${esc(assetStatus(asset?.state, i.reason))}</div>`;
+    }).join("")}</div>`;
 }
 export function library({ api }) {
   const root = $("#library");
@@ -25,18 +55,27 @@ export function library({ api }) {
     <div class="feedback" role="status"></div><div class="report"></div>
     <div class="list stack"></div>`;
   const list = $(".list", root), message = $(".feedback", root), input = $("input", root);
-  let query = "", revision = 0;
-  async function load(offset = 0) {
+  const buttons = $$("[data-verify]", root);
+  const report = $(".report", root);
+  let query = "", revision = 0, offset = 0;
+  let scans = new Map();
+  async function load(page = 0) {
     const rev = ++revision;
+    offset = page;
+    buttons.forEach(btn => busy(btn, false));
+    feedback(message);
     try {
       const data = await api.request(`/library?query=${encodeURIComponent(query)}&limit=10&offset=${offset}`);
       if (rev !== revision) return;
-      list.innerHTML = data.entries.map(entry).join("") + pager(offset, data.next_cursor, 10, data.total);
+      const pages = pager(offset, data.next_cursor, 10, data.total);
+      list.innerHTML = data.entries.map(row => entry(row, scans.get(row.archive_id))).join("") + pages;
       if (!data.entries.length) {
-        list.innerHTML = query ? empty("未找到匹配的归档", "请尝试其他标题或 UP 主。") +
-          '<button class="text">清除搜索</button>' : empty("媒体库为空", "完成归档后，可在这里查看文件和巡检结果。") +
+        if (offset || data.total) list.innerHTML = empty("本页暂无可显示的档案", "请检查归档目录是否可访问。") + pages;
+        else if (query) {
+          list.innerHTML = empty("未找到匹配的归档", "请尝试其他标题或 UP 主。") + '<button class="text">清除搜索</button>';
+          $("button", list).onclick = () => { input.value = query = ""; load(); };
+        } else list.innerHTML = empty("媒体库为空", "完成归档后，可在这里查看文件和巡检结果。") +
           '<a href="#workspace">返回视频解析</a>';
-        if (query) $("button", list).onclick = () => { input.value = query = ""; load(); };
       }
       for (const b of $$("[data-page]", list)) b.onclick = () => load(+b.dataset.page);
     } catch (err) { if (rev === revision) feedback(message, errorText(err), true); }
@@ -44,30 +83,25 @@ export function library({ api }) {
   $("form", root).onsubmit = e => {
     e.preventDefault();
     query = input.value.trim();
-    feedback(message);
     load();
   };
-  const buttons = $$("[data-verify]", root);
   for (const b of buttons) b.onclick = async () => {
+    const rev = ++revision;
     buttons.forEach(btn => busy(btn, true));
     feedback(message, "正在巡检本机文件…");
     const deep = b.dataset.verify === "deep";
     try {
       const result = await api.request("/library/verify", { incremental: !deep, deep });
-      if (!root.contains(list)) return;
-      const counts = result.counts || result.summary || result;
-      const issues = (result.issues || result.diagnostics || result.items || [])
-        .filter(i => !["healthy", "ok", "skipped"].includes(i.status));
-      const missing = issues.filter(i => (i.reason || i.status)?.toLowerCase() === "missing").length;
-      const healthy = counts.checked == null ? "—" : counts.checked - issues.length;
-      $(".report", root).innerHTML = `<div class="notice">健康 ${esc(counts.healthy ?? counts.ok ?? healthy)}
-        · 缺失 ${esc(counts.missing ?? missing)} · 损坏 ${esc(counts.damaged ?? counts.corrupt ?? issues.length - missing)}
-        · 跳过 ${esc(counts.skipped ?? counts.reused ?? 0)}
-        ${issues.map(i => `<div class="bad">${esc(i.abs_path || i.path || i.asset_id)} · ${esc(i.reason || i.message || i.status)}</div>`).join("")}</div>`;
-      feedback(message);
-      load();
-    } catch (err) { feedback(message, errorText(err), true); }
-    finally { buttons.forEach(btn => busy(btn, false)); }
+      if (rev !== revision) return;
+      scans = new Map((result.entries || []).map(row => [row.archive_id,
+        { assets: new Map(row.assets.map(a => [a.asset_id, a])) }]));
+      report.innerHTML = renderReport(result, scans);
+      await load(offset);
+    } catch (err) {
+      if (rev !== revision) return;
+      buttons.forEach(btn => busy(btn, false));
+      feedback(message, errorText(err), true);
+    }
   };
   load();
   return () => { revision++; };

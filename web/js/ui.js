@@ -91,7 +91,23 @@ export function pager(cursor, next, limit, total) {
     <button data-page="${esc(next)}" ${next == null ? "disabled" : ""}>下一页</button>
   </div>`;
 }
-const kinds = { video: "视频", audio: "音频", cover: "封面", subtitle: "字幕", danmaku: "弹幕", metadata: "元数据" };
+const kinds = { video: "视频", audio: "音频", cover: "封面", subtitle: "字幕", danmaku: "弹幕",
+  metadata: "元数据", metadata_json: "元数据", nfo: "NFO" };
+const states = {
+  verified: "核验通过", unverified: "已记录·待核验", inaccessible: "暂不可访问",
+  missing_at_path: "原位置缺失", hash_changed: "内容变化（哈希不符）", size_changed: "内容变化（大小不符）",
+  stream_invalid: "流异常", unstable: "核验期间文件变化，请重查", invalid: "核验异常",
+};
+const reasons = {
+  IO_ERROR: "暂不可访问", MISSING: "原位置缺失", HASH_MISMATCH: states.hash_changed,
+  SIZE_MISMATCH: states.size_changed, STREAM_INVALID: states.stream_invalid,
+  CHANGED_DURING_SCAN: states.unstable, EMPTY: "内容变化（空文件）", NOT_FILE: "路径指向非文件",
+  HASH_MISSING: "缺少登记哈希", PATH_INVALID: "路径无效",
+};
+export function assetStatus(state, reason) {
+  if (state === "inaccessible") return states.inaccessible;
+  return reasons[reason] || reason || states[state] || states.unverified;
+}
 export function assetBadges(assets = []) {
   return [...new Set(assets.map(a => a.kind || a))].map(k => badge(kinds[k] || k)).join("");
 }

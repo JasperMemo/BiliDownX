@@ -15,6 +15,7 @@ import pywintypes
 
 from kilidown.adapters.auth import Vault, identity
 from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
+from kilidown.core.asset_state import Verification, plan_assets
 from kilidown.core.presets import snapshot
 from kilidown.core.spawner import ensure_worker, managed
 from kilidown.core.template import home, local_environment, render, root_for, within
@@ -89,6 +90,49 @@ def asset_view(record):
     if a["kind"] == "subtitle":
         a["resource_uri"] = f"kilidown://assets/{a['asset_id']}/transcript"
     return a
+
+
+class _ScanStore:
+    """Keep the exact ledger snapshot read by verify_library, even during publication."""
+
+    def __init__(self, store):
+        self.store = store
+        self.tx = store.tx
+        self.assets = []
+
+    def rows(self, sql, args=()):
+        rows = self.store.rows(sql, args)
+        if "FROM downloaded_assets" in sql:
+            self.assets = rows
+        return rows
+
+
+def _archive_state(group, verification=None):
+    first = group[0]
+    try:
+        reachable = root_for(first["root_id"]).is_dir()
+    except OSError, Failure:
+        reachable = False
+    media = [a for a in group if a["kind"] in ("video", "audio", "subtitle")]
+    transcript = len(media) == 1 and media[0]["kind"] == "subtitle"
+    plan = plan_assets(
+        first["archive_id"],
+        group,
+        root_reachable=reachable,
+        verification=verification,
+        primary_asset_id=media[0]["asset_id"] if transcript else None,
+    )
+    return {
+        "archive_id": first["archive_id"],
+        "has_manifest": plan["has_manifest"],
+        "primary_verified": plan["primary_verified"],
+        "checked_at": verification.checked_at if verification else None,
+        "assets": [
+            {k: item[k] for k in ("asset_id", "kind", "primary", "state", "diagnostic", "checked_at")}
+            | {"created": row["created"]}
+            for item, row in zip(plan["items"], group, strict=True)
+        ],
+    }
 
 
 def _path_preview(spec):
@@ -320,7 +364,16 @@ class Client:
     def verify(self, ref=None, *, deep=False, incremental=False):
         from kilidown.core.integrity import verify_library
 
-        return verify_library(self.store, ref, deep=deep, incremental=incremental)
+        scan = _ScanStore(self.store)
+        report = verify_library(scan, ref, deep=deep, incremental=incremental)
+        verification = Verification(report, frozenset(a["asset_id"] for a in scan.assets), time.time())
+        groups = {}
+        for asset in scan.assets:
+            groups.setdefault(asset["archive_id"], []).append(asset)
+        return report | {
+            "checked_at": verification.checked_at,
+            "entries": [_archive_state(group, verification) for group in groups.values()],
+        }
 
     def library(
         self,
@@ -368,11 +421,15 @@ class Client:
                 if authorized(a)
             ]
             if group:
+                state = _archive_state(group)
+                for asset, observation in zip(group, state["assets"], strict=True):
+                    asset.update(observation)
                 entries.append(
                     {
                         k: group[0][k]
                         for k in ("bvid", "cid", "archive_id", "title", "uploader", "preset", "root_id")
                     }
+                    | state
                     | {
                         "assets": group,
                         "summary_uri": "kilidown://archives/" + r["archive_id"] + "/summary",
