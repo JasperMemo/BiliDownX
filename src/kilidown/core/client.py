@@ -169,6 +169,19 @@ class Client:
         job = self.store.submit(spec, request.idempotency_key, self.vault.session()["generation"])
         return self.receipt(job)
 
+    def batch(self, manifest, overrides=None, limit=None, key=None, dry_run=False):
+        from pydantic import TypeAdapter
+
+        from kilidown.core.batch import plan, summary
+        from kilidown.schemas import RequestKey
+
+        spec = plan(manifest, overrides, limit)
+        TypeAdapter(RequestKey | None).validate_python(key)
+        if dry_run:
+            return summary(spec, "dry_run")
+        job = self.store.submit(spec, key, self.vault.session()["generation"])
+        return self.receipt(job)
+
     def receipt(self, job):
         state = "idle"
         if job["status"] not in TERMINAL | {"paused"}:
@@ -190,17 +203,23 @@ class Client:
         job = self.store.control(job_id, action, self.vault.session()["generation"])
         return self.receipt(job) | {"desired_state": job["desired_state"], "action": action}
 
-    def status(self, job_id=None, idempotency_key=None, recent=False, detail="summary"):
+    def status(
+        self, job_id=None, idempotency_key=None, recent=False, detail="summary", limit=100, cursor=0
+    ):
         require(sum(map(bool, (job_id, idempotency_key, recent))) == 1)
         if recent:
             return {"status": "ok", "jobs": self.store.recent()}
         require(detail in ("summary", "items", "assets"))
-        j = self.store.status(job_id, idempotency_key)
+        require(1 <= limit <= 100 and cursor >= 0)
+        j = self.store.status(
+            job_id, idempotency_key, with_assets=detail == "assets", offset=cursor, limit=limit
+        )
         j["resolution_complete"] = all(
             i["media"] or i["status"] in ("failed", "cancelled") for i in j["items"]
         )
-        j["errors"] = [i["error"] for i in j["items"] if i["error"]]
-        j["warnings"] = [w for i in j["items"] for w in i["warnings"]]
+        j["total"] = len(j["items"])
+        j["errors"] = [i["error"] for i in j["items"] if i["error"]][:20]
+        j["warnings"] = [w for i in j["items"] for w in i["warnings"]][:20]
         j["dedup_hit"] = bool(j["counts"].get("skipped"))
 
         def fraction(i):
@@ -220,12 +239,14 @@ class Client:
         if detail == "summary":
             j.pop("items")
         else:
+            j["next_cursor"] = cursor + limit if cursor + limit < j["total"] else None
+            j["items"] = j["items"][cursor : cursor + limit]
             for item in j["items"]:
                 if detail == "assets":
                     item["assets"] = [asset_view(a) for a in item.get("assets", []) if authorized(a)]
                 else:
                     item.pop("assets", None)
-            if detail == "assets" and len(j["items"]) == 1:
+            if detail == "assets" and j["total"] == 1 and len(j["items"]) == 1:
                 j["assets"] = j["items"][0]["assets"]
         return j
 

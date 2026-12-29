@@ -62,7 +62,11 @@ async def test_real_stdio(mode):
         )
         assert len((await server.list_resources()).resources) == 1
         assert len((await server.list_resource_templates()).resource_templates) == 4
-        assert len((await server.list_prompts()).prompts) == 2
+        assert {p.name for p in (await server.list_prompts()).prompts} == {
+            "diagnose_download_failure",
+            "archive_and_summarize",
+            "batch_course_download",
+        }
         response = await server.call_tool("list_presets", {})
         assert not response.is_error and response.structured_content["presets"][1]["quality"] == 120
         assert len(response.content[0].text.encode()) <= 1536

@@ -182,7 +182,7 @@ class Bili:
                 raise
             return self.json(API + path, sign(params, self.key(key), int(time.time())))
 
-    def resolve(self, value):
+    def video_info(self, value):
         ref = normalize(value)
         for _ in range(3):
             if not ref.startswith("https:"):
@@ -203,6 +203,11 @@ class Bili:
         )
         if ident.startswith("BV"):
             require(ident == bvid, "CONFLICT", "Upstream media identity changed")
+        return info, page
+
+    def resolve(self, value):
+        info, page = self.video_info(value)
+        bvid = info["bvid"]
         pages = info.get("pages") or []
         require(page or len(pages) == 1, "INVALID_INPUT", "Choose a single part with ?p=N")
         ix = int(page or 1)

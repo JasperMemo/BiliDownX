@@ -30,7 +30,7 @@ def parse(args):
     for name, subcommands in {
         "auth": "status login logout",
         "jobs": "list status watch pause resume cancel retry",
-        "batch": "submit",
+        "batch": "submit validate",
         "library": "list show verify",
         "presets": "list show render-path save create update",
         "worker": "run",
@@ -47,11 +47,33 @@ def parse(args):
             if name == "batch":
                 sub.add_argument("inputs", nargs="*")
                 sub.add_argument("--stdin", action="store_true")
+                sub.add_argument("--manifest", metavar="FILE")
+                sub.add_argument(
+                    "--expand",
+                    choices=[
+                        "auto",
+                        "single",
+                        "parts",
+                        "ugc_season",
+                        "season",
+                        "series",
+                        "favorite",
+                        "up",
+                        "toview",
+                    ],
+                )
+                sub.add_argument("--parts", help="One-based range, e.g. 1,3-8 or all")
+                sub.add_argument("--since-pubdate", metavar="YYYY-MM-DD")
+                sub.add_argument("--keyword-filter")
+                sub.add_argument("--max-items", type=int)
                 options(sub)
+                sub.set_defaults(preset=None)
             if name == "jobs":
                 if op == "status":
                     sub.add_argument("job_id", nargs="?")
                     sub.add_argument("--idempotency-key")
+                    sub.add_argument("--limit", type=int, default=100)
+                    sub.add_argument("--cursor", type=int, default=0)
                     sub.add_argument(
                         "--detail", choices=["summary", "items", "assets"], default="summary"
                     )
@@ -193,6 +215,51 @@ def dispatch(a, stream, start):
         if op == "show":
             return describe(a.preset, get_preset(a.preset))
         return save_preset(a.preset, a.base, overrides(a), op)
+    if cmd == "batch":
+        from kilidown.core.batch import Manifest, Selection, load_manifest, plan, source, summary
+
+        require(sum(map(bool, (a.inputs, a.stdin, a.manifest))) == 1)
+        require(0 <= a.wait <= 120)
+        values = list(a.inputs)
+        if a.stdin:
+            for line in sys.stdin:
+                if line.strip() and not line.strip().startswith("#"):
+                    values.append(line.strip())
+                    require(len(values) <= 500)
+        structured = bool(
+            a.manifest
+            or a.expand
+            or a.parts is not None
+            or a.since_pubdate
+            or a.keyword_filter
+            or a.max_items is not None
+            or any(source(v)["kind"] != "single" for v in values)
+        )
+        if structured or op == "validate":
+            require(structured or len(values) <= 10)
+            manifest = load_manifest(a.manifest) if a.manifest else Manifest(items=values)
+            selector = overrides(a).model_dump(exclude_unset=True, exclude_none=True)
+            selector.update(
+                {
+                    k: getattr(a, k)
+                    for k in ("preset", "expand", "parts", "since_pubdate", "keyword_filter")
+                    if getattr(a, k) is not None
+                }
+            )
+            selection = Selection.model_validate(selector)
+            if op == "validate" or a.dry_run:
+                require(not (a.watch or a.wait or stream))
+                return summary(
+                    plan(manifest, selection, a.max_items),
+                    "validated" if op == "validate" else "dry_run",
+                )
+            client = Client()
+            j = client.batch(manifest, selection, a.max_items, a.idempotency_key)
+            if not (a.wait or a.watch or stream) or j["worker_state"] == "needs_resume":
+                return j
+            return watch(client, j["job_id"], start + a.wait if a.wait else None, stream, True)
+        a.inputs = values
+        a.preset = a.preset or "archive_1080p"
     client = Client()
     if cmd == "presets":
         from kilidown.core.template import render, root_for
@@ -220,12 +287,6 @@ def dispatch(a, stream, start):
     if cmd in ("get", "batch"):
         require(0 <= a.wait <= 120)
         values = [a.input] if cmd == "get" else a.inputs
-        if cmd == "batch" and a.stdin:
-            require(not values)
-            for line in sys.stdin:
-                if line.strip() and not line.strip().startswith("#"):
-                    values.append(line.strip())
-                    require(len(values) <= 10)
         request = Request(
             inputs=values,
             preset=a.preset,
@@ -240,7 +301,9 @@ def dispatch(a, stream, start):
         if op == "list":
             return client.status(recent=True)
         if op == "status":
-            return client.status(a.job_id, a.idempotency_key, detail=a.detail)
+            return client.status(
+                a.job_id, a.idempotency_key, detail=a.detail, limit=a.limit, cursor=a.cursor
+            )
         if op == "watch":
             return watch(client, a.job_id, None, stream)
         return client.control(a.job_id, "retry_failed" if op == "retry" else op)

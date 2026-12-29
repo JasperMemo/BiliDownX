@@ -1,8 +1,8 @@
 # Kilidown 阶段交接与续跑指南（Handoff）
 
-> **更新时间**：2026-12-29 18:13（分支：`JudgeZhao/refactor-bilidown`）
+> **更新时间**：2026-12-29 18:21（分支：`JudgeZhao/refactor-bilidown`）
 
-> **当前里程碑**　P0.5 指定增强项已完成，离线测试 55/55。P0 基线见 `40cdfdf`。真实扫码与 1080P HEVC 五项归档为上次验收记录，本轮没有使用真实账号。
+> **当前里程碑**　P0.5 指定增强项已在 `5552d0d` 交付。Phase 1 集合与 Manifest 首个增量已完成离线验收，共 75 项测试通过。P0 基线见 `40cdfdf`。真实扫码与 1080P HEVC 五项归档为上次验收记录，本轮没有使用真实账号。
 
 ---
 
@@ -49,10 +49,37 @@ uv run kilidown presets update wide --cover jpg --json
 uv run kilidown get BV1Q827zBE42 --preset audio_podcast --audio-format flac --audio-policy transcode --dry-run --json
 ```
 
-### 下一棒 B：Phase 1 大规模结构化批量下载
-1. **集合展开（`DiscoveryProvider` 批量解析）**：支持多 P 课程（`parts` 范围筛选）、合集（`ugc_season`）、系列（`series`）、收藏夹、UP 主主页、稍后再看的分页限流展开；
-2. **Manifest 批量编排**：支持 `kilidown batch submit --manifest <json|yaml|jsonl>` 与 `batch validate`；
-3. **高阶画质引擎**：可选接入 `BBDownNext`（NativeAOT）并按策略自动降级 `yt-dlp`。
+### Phase 1 首个增量已交付
+
+- `uv run pytest` 通过 75 项（30.40 秒）。`uv run ruff check src tests`、`uv run ruff format --check src tests`、`uv lock --check` 全部通过。新增 20 项离线测试覆盖集合分页、过滤、Manifest 校验、MCP 参数、原子展开、1,000 项边界、暂停、取消、风控、课程多 P 到字幕归档。数据来自合成响应，尚未实测线上各集合。
+- 旧入口默认保持 1–10 个独立视频。集合 URL 自动启用结构化模式。多 P 指定 `--parts all` 或 `--parts 1,3-5`。视频附带的合集指定 `--expand ugc_season`。使用 `--expand auto` 可显式启用结构化输入。支持 UP 主页、收藏夹、空间列表 season/series、稍后再看，日期按北京时间比较，关键词按标题匹配。稍后再看需已登录。已声明多 P 数量的列表条目按分 P 展开。未声明且实际多 P 的条目保留单 P 防误选检查，请单独指定范围。
+- 入口离线写入一个待展开意图。Worker 在共享限速与冷却下逐页获取，只在整轮成功后原子替换为有序下载项。暂停后恢复会重新开始尚未提交的枚举。分页重复、单源超过 100 页、实际展开超过上限均明确失败，不静默截断。每个已展开条目沿用原下载与发布流程。可按 `jobs status JOB_ID --detail items --limit 20 --cursor 0 --json` 查看详情。
+- `batch validate` 和结构化 `--dry-run` 只做本地静态校验，不访问 B 站或承诺远程条数。Manifest 是用户明确指定的本机文件，最多 2 MiB、500 个输入，展开最多 1,000 项。支持 JSON/YAML 对象或数组、JSONL 每行一个条目。禁止重复键、YAML 锚点、别名和不可信标签。优先级依次为命令行覆盖、单条覆盖、文件 defaults、本机预设。文件不存入账本，只冻结已校验配置和规范来源。MCP 不接受本地 Manifest 路径，保持 8 个工具与 5 个资源入口，并增加第 3 个提示 `batch_course_download`。
+- 代码入口为 `core/batch.py`、`adapters/bilibili/collections.py`、`Store.expand`、`Worker.execute`，测试集中在 `tests/test_batch.py`。仍使用现有 WAL 库，原受理和归档记录无需迁移。当前按单 Worker 串行下载，尚未接入可选 BBDownNext、自动引擎切换、订阅或常驻服务。
+
+以下是本地 course.yaml 的格式示例。示例仅用于静态校验，提交前应改用有权访问的真实课程和分 P 范围。
+
+```yaml
+defaults:
+  preset: archive_1080p
+  assets:
+    cover: webp
+    danmaku: both
+max_items: 20
+items:
+  - input: BV1xx411c7mD
+    parts: "1,3-5"
+```
+
+```powershell
+uv run kilidown batch validate --manifest .\course.yaml --json
+uv run kilidown batch submit --manifest .\course.yaml --dry-run --json
+uv run kilidown batch submit --manifest .\course.yaml --watch --jsonl
+```
+
+### 下一步验证
+
+优先在真实有权限账号环境低频抽查 4K 宽屏、单个多 P 课程与一页集合。核对返回字段、总量和实际画质后再做大批次。不要用真实网站制造限流。BBDownNext 的认证隔离、版本固定、混流和断点能力须单独验证。
 
 ### 下一棒 C：Phase 2 自动更新监控闭环（延后）
 * 按 [docs/05-monitoring-and-scrapling-comparison.md](05-monitoring-and-scrapling-comparison.md) 落地 `BiliApiSource` + `discovery_sources` / `seen_items`（联合主键防跨源误去重）+ 首跑 24h 防雪崩 + Windows 定时任务 + 可选 `D:\scrapling` / RSS / JsonDrop 插件。

@@ -149,7 +149,7 @@ class Store:
                     "INSERT INTO job_inputs(input_id,job_id,pos,source) VALUES(?,?,?,?)",
                     [(uid(), jid, i, s) for i, s in enumerate(spec["inputs"])],
                 )
-        return self.status(jid)
+        return self.status(jid, with_assets=False)
 
     def recent(self, limit=20):
         return self.rows(
@@ -157,13 +157,13 @@ class Store:
             (limit,),
         )
 
-    def status(self, job_id=None, key=None):
+    def status(self, job_id=None, key=None, *, with_assets=True, offset=0, limit=100):
         require(bool(job_id) != bool(key))
         with closing(self.connect()) as c:
             c.execute("BEGIN")
             job = asdict(
                 c.execute(
-                    "SELECT job_id,idempotency_key,status,desired_state FROM jobs WHERE "
+                    "SELECT job_id,idempotency_key,status,desired_state,json_array_length(spec,'$.batch') AS source_count FROM jobs WHERE "
                     + ("job_id" if job_id else "idempotency_key")
                     + "=?",
                     (job_id or key,),
@@ -181,11 +181,16 @@ class Store:
                     (job["job_id"],),
                 )
             ]
-            for item in items:
+            for index, item in enumerate(items):
                 for field in ("media", "error", "warnings"):
                     if item[field]:
                         item[field] = json.loads(item[field])
-                if item["archive_id"] and item["status"] in ("completed", "skipped"):
+                if (
+                    with_assets
+                    and offset <= index < offset + limit
+                    and item["archive_id"]
+                    and item["status"] in ("completed", "skipped")
+                ):
                     item["assets"] = [
                         dict(r)
                         for r in c.execute(
@@ -193,7 +198,9 @@ class Store:
                         )
                     ]
         job.update(
-            items=items, accepted_inputs=len(items), counts=dict(Counter(i["status"] for i in items))
+            items=items,
+            accepted_inputs=job.pop("source_count") or len(items),
+            counts=dict(Counter(i["status"] for i in items)),
         )
         return job
 
@@ -231,7 +238,7 @@ class Store:
                     (target, job_id),
                 )
             self.aggregate(c, job_id)
-        return self.status(job_id)
+        return self.status(job_id, with_assets=False)
 
     def recover(self):
         """Called only by the process holding the exclusive worker lock."""
@@ -275,6 +282,27 @@ class Store:
             self.aggregate(c, row["job_id"])
             return row
 
+    def expand(self, t, children):
+        """Atomically replace the sole unresolved input. No partial page is ever schedulable."""
+        require(t["source"] == "@expand" and 0 < len(children) <= t["spec"]["max_items"])
+        payload = [
+            (uid(), t["job_id"], i, json.dumps(child, separators=(",", ":")))
+            for i, child in enumerate(children)
+        ]
+        with self.tx() as c:
+            state = self.fence(c, t)
+            require(state != "cancel", "CANCELLED")
+            require(
+                c.execute(
+                    "DELETE FROM job_inputs WHERE input_id=? AND source='@expand'", (t["input_id"],)
+                ).rowcount,
+                "CONFLICT",
+            )
+            c.executemany("INSERT INTO job_inputs(input_id,job_id,pos,source) VALUES(?,?,?,?)", payload)
+            if state == "pause":
+                c.execute("UPDATE job_inputs SET status='paused' WHERE job_id=?", (t["job_id"],))
+            self.aggregate(c, t["job_id"])
+
     def pending(self):
         return bool(
             self.one(
@@ -305,6 +333,8 @@ class Store:
                 "UPDATE job_inputs SET lease_expires=?,stage=coalesce(?,stage) WHERE input_id=?",
                 (time.time() + 120, stage, t["input_id"]),
             )
+
+            return desired
 
     def resolved(self, t, work_key, archive_id, media):
         with self.tx() as c:

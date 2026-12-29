@@ -5,6 +5,7 @@ import json
 import sqlite3
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from kilidown.adapters.auth import Vault, secure_logs
@@ -52,6 +53,10 @@ def destination(store, root, media, spec, base, work_key):
     return archive_id, default, False
 
 
+class ExpansionPaused(Exception):
+    """An uncommitted enumeration can be safely restarted on resume."""
+
+
 class Worker:
     def __init__(self, store=None, vault=None):
         self.store = store or Store()
@@ -96,7 +101,9 @@ class Worker:
                 )
                 written = max(partial, max((n for _, n in sizes), default=0))
                 progress = (written, estimate or None, spec["engine"])
-            self.store.tick(t, stage, progress=progress)
+            desired = self.store.tick(t, stage, progress=progress)
+            if stage == "expanding" and desired == "pause":
+                raise ExpansionPaused()
             require(
                 t["generation"] == self.vault.session()["generation"], "AUTH_EXPIRED", "Account changed"
             )
@@ -105,7 +112,22 @@ class Worker:
         auth = self.vault.session()
         require(t["generation"] == auth["generation"], "AUTH_EXPIRED")
         client = self.session(auth)
-        media = client.resolve(t["source"])
+        if t["source"] == "@expand":
+            from kilidown.adapters.bilibili.collections import expand
+
+            self.store.expand(t, expand(client, spec, tick))
+            return
+        if "batch" in spec:
+            leaf = json.loads(t["source"])
+            spec = spec["batch"][leaf["index"]]["options"]
+            media = client.resolve(leaf["ref"])
+            require(
+                not leaf.get("cid") or int(leaf["cid"]) == media.cid, "CONFLICT", "Part identity changed"
+            )
+            if leaf.get("collection"):
+                media = replace(media, collection=leaf["collection"])
+        else:
+            media = client.resolve(t["source"])
         root = root_for(spec["root_id"])
         require(str(root) == spec["root"], "PATH_INVALID", "Authorized root changed")
         from kilidown.adapters.postprocess.formats import transcode_audio
@@ -116,6 +138,8 @@ class Worker:
         template = spec["naming_template"]
         # Preserve P0 keys while separating aliases/encodings used in the physical path.
         identity = [media.bvid, media.cid, preset, profile, str(root), template]
+        if "{collection}" in template and media.collection:
+            identity.append(media.collection)
         if "{preset}" in template and spec["preset"] != preset:
             identity.append(spec["preset"])
         if "{codec}" in template and preset == "audio_podcast":
@@ -245,6 +269,9 @@ class Worker:
         th.start()
         try:
             self.execute(t)
+            return
+        except ExpansionPaused:
+            self.store.finish(t, "retry_wait")
             return
         except Failure as e:
             error = e

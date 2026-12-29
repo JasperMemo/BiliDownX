@@ -58,10 +58,13 @@ class Overrides(DTO):
     format: FormatOverride = Field(default_factory=FormatOverride)
 
 
+RequestKey = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]{1,128}$")]
+
+
 class Request(Overrides):
     inputs: list[str] = Field(min_length=1, max_length=10)
     preset: Preset = "archive_1080p"
-    idempotency_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$")
+    idempotency_key: RequestKey | None = None
 
     def checked(self):
         self.inputs = [normalize(v) for v in self.inputs]
@@ -114,6 +117,8 @@ class Result(DTO):
     naming_template: str | None = None
     preview: str | None = None
     effective: dict[str, Any] | None = None
+    max_items: int | None = None
+    source_kinds: list[str] | None = None
     canonical_url: str | None = None
     p_index: int | None = None
     duration_sec: int | None = None
