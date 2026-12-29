@@ -126,7 +126,7 @@ export function encodingPanel(data) {
   const audio = data.tracks.filter(t => t.type === "audio" && t.codecs)
     .map(t => t.codecs + (t.bandwidth > 0 ? ` · ${t.bandwidth / 1000} kb/s` : ""));
   return `<section class="panel padded stack" id="encoding">
-    <h2>编码用途提示 · P${esc(data.inspected_part?.page ?? data.p_index ?? 1)}</h2>
+    <h2>编码用途提示 · 仅核验组合 · P${esc(data.inspected_part?.page ?? data.p_index ?? 1)}</h2>
     <div id="tracks" class="stack"><label>用途
       <select id="purpose">${options({ play: "通用播放", source: "保留素材", space: "节省空间" }, "play")}</select></label>
     ${candidates.some(c => c.codec === "HEVC") ? '<label class="check" hidden><input type="checkbox" id="hevc">已确认目标软件支持 HEVC</label>' : ""}
@@ -161,7 +161,7 @@ export function bindEncoding(panel, data, api, download) {
   const purpose = $('[name="purpose"]', root), support = $('[name="support"]', root);
   if (!purpose) return;
   const details = $("details", root);
-  details.insertAdjacentHTML("beforeend", `<small>仅核验当前分 P 的轨道组合，实际下载由预设决定。</small>
+  details.insertAdjacentHTML("beforeend", `<small>仅核验组合。手选轨道只用于检查，下载按预设执行。</small>
     <button type="button" id="track-check">核验轨道组合</button>
     <div role="status" id="track-result"></div>`);
   const check = $("#track-check", root), result = $("#track-result", root);
@@ -191,7 +191,7 @@ export function bindEncoding(panel, data, api, download) {
       const plan = await api.tracksPlan({
         bvid: data.bvid, cid: data.inspected_part?.cid ?? data.cid, engine, constraints,
       });
-      if (rev === revision) feedback(result, [engine, "匹配成功", plan.video.codec,
+      if (rev === revision) feedback(result, [engine, "仅核验组合", "匹配成功", plan.video.codec,
         plan.video.height && plan.video.height + "p", plan.audio?.codec].filter(Boolean).join(" · "));
     } catch (err) {
       if (rev === revision) feedback(result, errorText(err), true);
@@ -213,12 +213,58 @@ export function bindEncoding(panel, data, api, download) {
   update();
 }
 
-export function basketDrawer(api, submitted) {
+const trackNotice = "手选轨道仅用于检查，未绑定到下载。";
+
+function outputSummary(preset, policy) {
+  if (!preset) return `${policy.preset} · 预设信息不可用`;
+  const parts = [presetLabel(preset)];
+  const engine = policy.engine || preset.engine;
+  if (engine) parts.push(engine === "yt_dlp" ? "yt-dlp" : engine);
+  if (preset.mode === "assets_only" || preset.base === "ai_transcript") {
+    parts.push("仅附件");
+  } else if (preset.mode === "audio_only" || preset.base === "audio_podcast") {
+    const codec = policy.format?.audio_codec || preset.format?.audio_codec || "aac";
+    parts.push(codec === "aac" ? "M4A · AAC 原样复制" : codec.toUpperCase() + " 转码");
+  } else {
+    if (preset.quality) parts.push(qualityLabel(preset.quality));
+    if (preset.container) parts.push(preset.container.toUpperCase());
+    parts.push("视频编码 " + (preset.video_codec || preset.codec || "自动"));
+  }
+  const assets = policy.assets || preset.assets || {};
+  const extras = [];
+  for (const [name, value] of [["封面", assets.cover], ["字幕", assets.subtitles], ["弹幕", assets.danmaku]]) {
+    if (value && value !== "none") extras.push(value === true ? name : name + " " + value.toUpperCase());
+  }
+  if (assets.metadata_json) extras.push("元数据");
+  if (assets.nfo) extras.push("NFO");
+  if (extras.length) parts.push(extras.join("、"));
+  return parts.join(" · ");
+}
+
+function basketSummary(basket, app) {
+  const groups = new Map();
+  for (const item of basket.selections) {
+    const policy = { ...basket.defaults };
+    for (const [key, value] of Object.entries(item.overrides || {})) {
+      if (value != null) policy[key] = value;
+    }
+    policy.preset ||= app.defaultPreset || "archive_1080p";
+    const preset = app.presets?.find(p => p.preset_id === policy.preset);
+    const summary = outputSummary(preset, policy);
+    groups.set(summary, (groups.get(summary) || 0) + 1);
+  }
+  if (!groups.size) return "";
+  const rows = Array.from(groups, ([summary, count]) => `${count} 条 · ${summary}`);
+  return ["全篮生效预设", ...rows, trackNotice].join("\n");
+}
+
+export function basketDrawer(api, submitted, app = {}) {
   const dialog = $("#basket"), draft = $("#draft"), status = $(".feedback", dialog);
   const preview = $("#basket-preview"), submit = $("#basket-submit"), remove = $("#remove-checked");
   const prev = $("#basket-prev"), next = $("#basket-next"), report = $("#basket-report");
   let state = drawerState({ revision: 0, selections: [] });
-  let loading = false, plan, key, restore;
+  let loading = false, plan, key, restore, previewRevision = 0;
+  const summary = $("#basket-summary");
   const completed = new Set();
   const view = { page: 1, pageSize: 50, complete: item => completed.has(JSON.stringify(item)) };
 
@@ -226,7 +272,11 @@ export function basketDrawer(api, submitted) {
     const count = visibleRows(state, view).filtered.length;
     const pages = Math.max(1, Math.ceil(count / view.pageSize));
     view.page = Math.min(pages, view.page);
-    renderDrawer(draft, state, dispatch, view);
+    // A refreshed server snapshot may describe another window's last edit.
+    // Only offer this page's acknowledged removals after a batch operation.
+    const basket = restore ? { ...state.basket, previous: restore.length ? restore : null } : state.basket;
+    renderDrawer(draft, { ...state, basket }, dispatch, view);
+    summary.textContent = state.conflict ? "" : basketSummary(state.basket, app);
     $("#basket-page").textContent = `${view.page} / ${pages}`;
     prev.disabled = view.page === 1;
     next.disabled = view.page === pages;
@@ -258,7 +308,7 @@ export function basketDrawer(api, submitted) {
     } catch (err) {
       if (err.status === 409) {
         state = updateDrawer(state, { type: "conflict" });
-        plan = restore = null;
+        plan = null;
       }
       feedback(status, err.status === 429 ? "风控冷却中，请稍后手动重试" : errorText(err), true);
     } finally {
@@ -272,30 +322,55 @@ export function basketDrawer(api, submitted) {
     replace(updated);
     restore = null;
   }
-  async function removeRows(all) {
-    const original = state.basket.selections;
-    // J1 accepts one source per revision. Keep the successful subset undoable on partial failure.
-    const changes = new Map();
-    original.forEach((item, index) => {
-      if (all) changes.set(JSON.stringify(item.source), { source: item.source });
-      else if (state.checked.has(index)) changes.set(index, { source: item.source, item });
-    });
+  function clearBasket() {
+    const items = state.basket.selections;
+    const sources = new Map(items.map(item => [JSON.stringify(item.source), item.source]));
+    if (!items.length || !confirm(`确认清空 ${sources.size} 个来源的 ${items.length} 条暂存项？逐来源清空，撤销仅限本页。`)) return;
+    const changes = Array.from(sources.values(), source => ({ source }));
+    return run(() => removeRows(items, changes, "清空"));
+  }
+  async function removeRows(items, changes, action) {
     const removed = new Set();
-    for (const [key, change] of changes) {
-      await edit({ action: "remove_source", ...change });
-      removed.add(key);
-      if (changes.size > 1) {
-        restore = original.filter((item, index) => removed.has(all ? JSON.stringify(item.source) : index));
+    plan = null;
+    report.textContent = "";
+    try {
+      for (const change of changes) {
+        const revision = state.basket.revision;
+        const updated = await api.basketEdit({ action: "remove_source", revision, ...change });
+        if (updated?.revision !== revision + 1 || !Array.isArray(updated.selections)) {
+          throw Error("移除响应异常");
+        }
+        replace(updated);
+        removed.add(change.item || JSON.stringify(change.source));
       }
+      return `已${action} ${items.length} 条，撤销仅限本页。`;
+    } catch (err) {
+      const unknown = !(err.status >= 400 && err.status < 500) || err.status === 408;
+      const reason = unknown ? "响应待核对" : err.status === 409 ? "版本冲突" : errorText(err);
+      try {
+        await reload();
+      } catch {
+        state = updateDrawer(state, { type: "conflict" });
+        throw Error(`${action}已停止（${reason}），刷新失败，剩余条数待核对。请刷新草稿。`);
+      }
+      const current = state.basket.selections;
+      const present = new Set(current.map(item => JSON.stringify(item)));
+      const remaining = items.filter(item => present.has(JSON.stringify(item))).length;
+      throw Error(`${action}已停止（${reason}），原有条目中还剩 ${remaining} 条未${action}，当前全篮共 ${current.length} 条。`);
+    } finally {
+      // Never use server undo here. It could revert a concurrent addition.
+      restore = items.filter(item => removed.has(item) || removed.has(JSON.stringify(item.source)));
     }
   }
   function dispatch(action) {
     if (loading) return;
     if (action.type === "refresh") return run(reload);
     if (state.conflict) return;
-    if (action.type === "clear") return run(() => removeRows(true));
-    if (action.type === "undo") return run(() => edit(restore ?
-      { action: "add", items: restore } : { action: "undo" }));
+    if (action.type === "clear") return clearBasket();
+    if (action.type === "undo") {
+      if (restore && !restore.length) return;
+      return run(() => edit(restore ? { action: "add", items: restore } : { action: "undo" }));
+    }
     if (action.type === "removeSource") return run(() => edit({
       action: "remove_source", source: action.source, item: state.basket.selections[action.index],
     }));
@@ -311,7 +386,9 @@ export function basketDrawer(api, submitted) {
   }
   async function reload() {
     const basket = await api.basket();
-    if (basket.revision !== state.basket.revision) restore = null;
+    if (!Number.isSafeInteger(basket?.revision) || !Array.isArray(basket.selections)) {
+      throw Error("暂存篮响应异常");
+    }
     replace(basket);
   }
   $("#open-basket").onclick = () => {
@@ -320,11 +397,20 @@ export function basketDrawer(api, submitted) {
   };
   prev.onclick = () => { view.page--; render(); };
   next.onclick = () => { view.page++; render(); };
-  remove.onclick = () => run(() => removeRows(false));
+  remove.onclick = () => {
+    const items = state.basket.selections.filter((item, index) => state.checked.has(index));
+    const changes = items.map(item => ({ source: item.source, item }));
+    return run(() => removeRows(items, changes, "移除"));
+  };
   preview.onclick = () => run(async () => {
     plan = null;
     completed.clear();
+    const revision = ++previewRevision;
+    report.textContent = "";
     const result = await api.basketPreview({ revision: state.basket.revision });
+    if (revision !== previewRevision || result.revision !== state.basket.revision) {
+      return "预设或暂存篮已变化，请重新预览";
+    }
     key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
     plan = result;
     for (const target of plan.targets) {
@@ -343,7 +429,7 @@ export function basketDrawer(api, submitted) {
     dialog.close();
     submitted(receipt);
   });
-  return items => {
+  function stage(items) {
     if (!items.length || loading) return;
     if (!dialog.open) dialog.showModal();
     return run(async () => {
@@ -351,7 +437,17 @@ export function basketDrawer(api, submitted) {
       await edit({ action: "add", items });
       return `已加入暂存篮 · 共 ${state.basket.selections.length} 项`;
     });
+  }
+  stage.invalidatePreview = () => {
+    previewRevision++;
+    if (plan) feedback(status, "预设已变化，请重新预览");
+    plan = null;
+    completed.clear();
+    submit.disabled = true;
+    report.textContent = "";
+    if (dialog.open && !loading) render();
   };
+  return stage;
 }
 
 export function exploreWorkspace(api, stage, inspect) {
@@ -522,7 +618,7 @@ export function workspace(app) {
     toast(`已创建任务 ${data.job_id || ""}`);
     app.show("jobs");
   }
-  const stage = basketDrawer(api, submitted);
+  const stage = basketDrawer(api, submitted, app);
   const resetBrowse = exploreWorkspace(api, stage, source => {
     input.value = source;
     form.requestSubmit();
@@ -554,8 +650,20 @@ export function workspace(app) {
     app.show("workspace");
     form.requestSubmit();
   };
+  function downloadOptions() {
+    return { preset: download.elements.preset.value, ...readAssets(download) };
+  }
+  function stageOptions() {
+    const { engine, assets, preset, audio_format, audio_policy } = downloadOptions();
+    const overrides = { engine, assets, preset };
+    if (audio_format) overrides.format = {
+      audio_codec: audio_format === "m4a" ? "aac" : audio_format, audio_policy,
+    };
+    return overrides;
+  }
   function invalidatePlan() {
     planRevision++;
+    $("#download-summary").textContent = `生效预设 · ${outputSummary(preset, stageOptions())}\n${trackNotice}`;
     feedback(plan);
   }
   function showPath() {
@@ -566,6 +674,7 @@ export function workspace(app) {
     node.hidden = !node.textContent;
   }
   function refreshOptions(name = app.defaultPreset) {
+    stage.invalidatePreview();
     preset = app.presets.find(p => p.preset_id === name) || app.presets[0];
     const entries = Object.fromEntries(app.presets.map(p => [p.preset_id, presetLabel(p)]));
     $("#options").innerHTML = `<label>下载预设<select name="preset">${options(entries, preset.preset_id)}</select></label>
@@ -688,11 +797,7 @@ export function workspace(app) {
     if (current.parts === "all" && !current.total) return feedback(plan, "请指定要暂存的分 P 范围", true);
     const pages = current.parts === "all" ? Array.from({ length: current.total }, (_, i) => i + 1) :
       current.parts || [Number(current.page) || 1];
-    const { engine, assets, audio_format, audio_policy } = readAssets(download);
-    const overrides = { engine, assets, preset: download.elements.preset.value };
-    if (audio_format) overrides.format = {
-      audio_codec: audio_format === "m4a" ? "aac" : audio_format, audio_policy,
-    };
+    const overrides = stageOptions();
     return stage(pages.map(p => ({
       ref: current.bvid, p, title: current.title, overrides,
       source: { kind: current.parts ? "parts" : "single" },
@@ -732,7 +837,7 @@ export function workspace(app) {
     e.preventDefault();
     if (!current || submitting) return;
     const f = download.elements, dry = e.submitter?.value !== "go", rev = seq, revision = planRevision;
-    const body = { inputs: [current.source], preset: f.preset.value, ...readAssets(download), dry_run: dry };
+    const body = { inputs: [current.source], ...downloadOptions(), dry_run: dry };
     const button = e.submitter || $(".submit button");
     try {
       if ($("#range")) {

@@ -203,6 +203,8 @@ dialog::backdrop { background: #080e2466; }
 #draft span { color: var(--muted); font-size: 12px; }
 #draft [aria-pressed="true"] { color: var(--blue); border-color: currentColor; }
 #basket-report { overflow-wrap: anywhere; }
+.output-summary { padding: 12px; background: var(--bg); border-radius: 8px; white-space: pre-line; }
+.output-summary:empty { display: none; }
 @media (max-width: 980px) {
   .bar { flex-wrap: wrap; gap: 0; padding-top: 12px; }
   nav { order: 3; width: 100%; height: 52px; justify-content: space-between; }

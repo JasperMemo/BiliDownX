@@ -39,6 +39,13 @@ function page(rows, query, key) {
 }
 export function createMock() {
   const catalog = structuredClone(presets);
+  const profiles = {
+    archive_4k: { mode: "video", quality: 120, container: "mkv" },
+    archive_1080p: { mode: "video", quality: 80, container: "mp4" },
+    audio_podcast: { mode: "audio_only", container: "m4a" },
+    ai_transcript: { mode: "assets_only" },
+  };
+  for (const preset of catalog) Object.assign(preset, profiles[preset.base]);
   const titles = ["山海之间 · 沿着海岸线去看日出", "走进云杉林", "星轨摄影手记", "城市与河流"];
   const pages = ["蓝调时刻", "海上日出", "穿越山谷", "潮汐与礁石", "星河入夜"].map((part, i) =>
     ({ part, duration: 240 + i * 35 }));
@@ -185,7 +192,7 @@ export function createMock() {
       validatePreset(body.name, body.naming_template);
       const index = catalog.findIndex(p => p.preset_id === body.name);
       if ((index >= 0) !== (method === "PUT")) throw Error("请检查预设名称");
-      const value = { ...body, preset_id: body.name, is_builtin: false };
+      const value = { ...profiles[body.base], ...body, preset_id: body.name, is_builtin: false };
       if (index >= 0) catalog[index] = value;
       else catalog.push(value);
       return value;
