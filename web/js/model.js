@@ -11,8 +11,8 @@ export const presets = Object.keys(builtins).map(preset_id => ({
   naming_template: template, assets: defaultAssets, format: {},
 }));
 export const qualityNames = {
-  127: "8K", 126: "杜比视界", 125: "HDR", 120: "4K", 116: "1080P 60", 112: "1080P+",
-  80: "1080P", 74: "720P 60", 64: "720P", 32: "480P", 16: "360P",
+  127: "8K", 126: "杜比视界", 125: "HDR", 120: "4K 档位", 116: "1080P（116 档）", 112: "1080P+",
+  80: "1080P", 74: "720P（74 档）", 64: "720P", 32: "480P", 16: "360P",
 };
 export const states = {
   running: "进行中", retry_wait: "等待重试", queued: "排队中", paused: "已暂停",
@@ -29,6 +29,10 @@ export function time(seconds) {
   return (t >= 3600 ? Math.floor(t / 3600) + ":" : "") + pair(Math.floor(t / 60) % 60) + ":" + pair(t % 60);
 }
 export function parseParts(input, total) {
+  if (!String(input).trim()) {
+    const limit = total ? `有效范围 P1–P${total}` : "最多选择 1000 个分 P";
+    throw Error(`请选择分 P 或填写范围，如 1,3-5 或 all（${limit}）`);
+  }
   if (input === "all") return "all";
   const parts = new Set();
   for (const part of String(input).split(",")) {
@@ -40,6 +44,52 @@ export function parseParts(input, total) {
     if (parts.size > 1000) throw Error("最多选择 1000 个分 P");
   }
   return [...parts].sort((a, b) => a - b);
+}
+export function pathPreview(target, sample, page) {
+  if (!target?.naming_template || !target.root) return "";
+  const location = `授权根目录 ${target.root} · 模板 ${target.naming_template}`;
+  if (!sample?.sample_directory || !page ||
+      !["preset", "base", "root_id", "root", "naming_template"].every(key => sample[key] === target[key])) {
+    return location;
+  }
+  return `样例目录（P${page}） ${sample.sample_directory} · 成品清晰度、编码、文件名、扩展名和体积待定，最终路径可能变化。`;
+}
+
+export function offlinePreview(receipt) {
+  const count = receipt.accepted_inputs ?? receipt.inputs?.length ?? receipt.items?.length ?? "未知";
+  return `输入数 ${count} · 未展开 · 目标数待定 · 未创建任务` +
+    (receipt.max_items ? ` · 上限 ${receipt.max_items} 条` : "");
+}
+
+function codecName(raw) {
+  if (/^(avc|h\.?264)/i.test(raw)) return "AVC";
+  if (/^(hev|hvc|h\.?265)/i.test(raw)) return "HEVC";
+  if (/^av0?1/i.test(raw)) return "AV1";
+}
+export function codecCandidates(data) {
+  const candidates = [];
+  for (const track of data.tracks || []) {
+    if (track.type !== "video") continue;
+    const codec = codecName(track.codecs);
+    if (!codec) continue;
+    const details = [];
+    if (track.width > 0 && track.height > 0) details.push(`${track.width}×${track.height}`);
+    if (track.frame_rate) details.push(`${track.frame_rate} fps`);
+    if (track.dynamic_range) details.push(track.dynamic_range);
+    if (track.bandwidth > 0) details.push(`${track.bandwidth / 1000} kb/s`);
+    if (track.size_bytes > 0) details.push(`大小 ${track.size_bytes} B`);
+    else if (track.average_total_bitrate > 0 && data.duration_sec > 0) {
+      details.push(`粗估 ${Math.ceil(track.average_total_bitrate * data.duration_sec / 8)} B`);
+    }
+    candidates.push({ quality: track.id, codec, details });
+  }
+  return candidates;
+}
+export function codecHint(codecs, purpose, hevcSupported, manual) {
+  if (manual && codecs.includes(manual)) return `手动偏好 ${manual}`;
+  if (purpose === "space" && hevcSupported && codecs.includes("HEVC")) return "同档优先考虑 HEVC";
+  if (codecs.includes("AVC")) return "分享或兼容性未知时优先考虑 AVC";
+  return "请先确认目标软件支持所选编码";
 }
 export const collection = source => /^https:\/\/(space\.bilibili\.com\/|www\.bilibili\.com\/(list\/|watchlater))/i.test(source);
 export const sampleFields = {
