@@ -8,10 +8,18 @@ from starlette.responses import JSONResponse
 
 from kilidown.entrypoints.web import create_app
 
-_READ = re.compile(
-    r"/api/(?:health|bootstrap|jobs(?:/[A-Za-z0-9_-]{1,128}(?:/events)?)?|library|presets|settings)"
-)
-_WRITE = re.compile(r"/api/jobs(?:/[A-Za-z0-9_-]{1,128}/(?:pause|resume|cancel))?")
+_ID = r"[A-Za-z0-9_-]{1,128}"
+_ROUTES = {
+    "GET": re.compile(
+        rf"/api/(?:health|bootstrap|auth/status|jobs(?:/{_ID}(?:/events)?)?"
+        rf"|(?:library|presets)(?:/{_ID})?|settings)"
+    ),
+    "POST": re.compile(
+        r"/api/(?:auth/(?:qr/(?:start|poll)|logout)|inspect|batch/(?:validate|submit)"
+        rf"|jobs(?:/{_ID}/(?:pause|resume|cancel|retry_failed))?|presets|library/verify|settings)"
+    ),
+    "PUT": re.compile(rf"/api/presets/{_ID}"),
+}
 
 
 class DesktopApp:
@@ -41,15 +49,12 @@ class DesktopApp:
         origins = headers.getlist("origin")
         if origins and origins != ["http://" + self.host]:
             return False
-        if scope["method"] == "GET":
-            return bool(_READ.fullmatch(path))
+        method = scope["method"]
+        route = _ROUTES.get(method)
+        if route is None or not route.fullmatch(path):
+            return False
         # The Web guard validates the token value against its own bootstrap state.
-        return (
-            scope["method"] == "POST"
-            and bool(_WRITE.fullmatch(path))
-            and bool(origins)
-            and len(headers.getlist("x-kilidown-token")) == 1
-        )
+        return method == "GET" or (bool(origins) and len(headers.getlist("x-kilidown-token")) == 1)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan":
