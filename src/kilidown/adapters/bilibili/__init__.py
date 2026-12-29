@@ -11,6 +11,7 @@ from curl_cffi import CurlOpt, requests
 
 from kilidown.adapters.storage.sqlite_store import uid
 from kilidown.core.spawner import FileLock
+from kilidown.core.track_options import track_evidence
 from kilidown.domain import Failure, Media, digest, normalize, require
 
 API = "https://api.bilibili.com"
@@ -239,10 +240,21 @@ class Bili:
         )
         dash = data.get("dash") or {}
         tracks = []
-        for stream in ("video", "audio"):
-            for f in dash.get(stream) or []:
+        streams = [
+            ("video", dash.get("video")),
+            ("audio", dash.get("audio")),
+            ("audio", (dash.get("dolby") or {}).get("audio")),
+            ("audio", (dash.get("flac") or {}).get("audio")),
+        ]
+        for stream, entries in streams:
+            if isinstance(entries, dict):
+                entries = [entries]
+            for f in entries or []:
+                evidence = track_evidence(f)
+                if evidence["id"] is None and stream == "video":
+                    continue
                 tracks.append(
-                    {k: f.get(k) for k in ("id", "codecs", "width", "height", "bandwidth")}
+                    evidence
                     | {
                         "type": stream,
                         "identity": digest(urlsplit(f.get("baseUrl") or f.get("base_url") or "").path),
