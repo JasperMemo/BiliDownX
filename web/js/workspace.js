@@ -1,3 +1,6 @@
+import { ExploreNavigation } from "../features/explore/navigation.mjs";
+import { drawerState, renderDrawer, updateDrawer, visibleRows } from "../features/basket/basket.js";
+import { mountTracks, sizeHint, trackPanel } from "../features/tracks/tracks.mjs";
 import { codecCandidates, codecHint, collection, offlinePreview, parseParts, pathPreview, qualityNames, time } from "./model.js";
 import { $, $$, assetFields, badge, busy, empty, errorText, esc, feedback, icon,
   options, presetLabel, readAssets, toast } from "./ui.js";
@@ -118,17 +121,18 @@ export function specification(data) {
 
 export function encodingPanel(data) {
   const candidates = codecCandidates(data);
-  if (!candidates.length) return "";
+  if (!candidates.length && !trackPanel(data)) return "";
   const qualities = [...new Set(candidates.map(c => c.quality))];
   const audio = data.tracks.filter(t => t.type === "audio" && t.codecs)
     .map(t => t.codecs + (t.bandwidth > 0 ? ` · ${t.bandwidth / 1000} kb/s` : ""));
   return `<section class="panel padded stack" id="encoding">
-    <label>编码用途提示 · P${esc(data.inspected_part?.page ?? data.p_index ?? 1)}
+    <h2>编码用途提示 · P${esc(data.inspected_part?.page ?? data.p_index ?? 1)}</h2>
+    <div id="tracks" class="stack"><label>用途
       <select id="purpose">${options({ play: "通用播放", source: "保留素材", space: "节省空间" }, "play")}</select></label>
-    <p id="editing" hidden>剪辑兼容性待验证，请确认剪辑软件支持原始编码和动态范围。</p>
     ${candidates.some(c => c.codec === "HEVC") ? '<label class="check" hidden><input type="checkbox" id="hevc">已确认目标软件支持 HEVC</label>' : ""}
+    <small>${sizeHint}</small></div>
+    <p id="editing" hidden>剪辑兼容性待验证，请确认剪辑软件支持原始编码和动态范围。</p>
     <div role="status" id="advice"></div>
-    <small>同一清晰度下，不同编码的文件大小可能差很多。文件更大，画面未必更清晰。</small>
     <details><summary>高级选项 · 编码与参数</summary><div class="stack">
       <small>手动偏好仅用于提示，实际下载由预设决定。</small>
       ${qualities.map(id => {
@@ -145,12 +149,60 @@ export function encodingPanel(data) {
   </section>`;
 }
 
-function bindEncoding(panel) {
-  const purpose = $("#purpose", panel), support = $("#hevc", panel);
+export function bindEncoding(panel, data, api, download) {
+  const root = $("#tracks", panel);
+  let selection, revision = 0;
+  mountTracks(root, data, value => {
+    selection = value;
+    revision++;
+    const result = $("#track-result", root);
+    if (result) feedback(result);
+  });
+  const purpose = $('[name="purpose"]', root), support = $('[name="support"]', root);
+  if (!purpose) return;
+  const details = $("details", root);
+  details.insertAdjacentHTML("beforeend", `<small>仅核验当前分 P 的轨道组合，实际下载由预设决定。</small>
+    <button type="button" id="track-check">核验轨道组合</button>
+    <div role="status" id="track-result"></div>`);
+  const check = $("#track-check", root), result = $("#track-result", root);
+  check.onclick = async () => {
+    const constraints = {};
+    const video = data.tracks[selection.video], audio = data.tracks[selection.audio];
+    if (video) {
+      const codec = $('[name="video"]', root).selectedOptions[0].dataset.codec;
+      if (codec) constraints.codec = codec;
+      if (video.height) constraints.height = video.height;
+      if (video.frame_rate && !video.vfr && !video.variable_frame_rate && !video.variableFrameRate) {
+        constraints.fps = String(video.frame_rate);
+      }
+      if (video.dynamic_range) constraints.dynamic_range = video.dynamic_range;
+    }
+    if (audio) {
+      const codec = $('[name="audio"]', root).selectedOptions[0].dataset.codec;
+      if (codec) constraints.audio_codec = codec;
+      if (audio.id) constraints.audio_id = audio.id;
+    }
+    if (!Object.keys(constraints).length) return feedback(result, "请选择有可核验参数的轨道", true);
+    const rev = ++revision;
+    const engine = download.elements.engine.value;
+    busy(check, true);
+    feedback(result, "正在核验…");
+    try {
+      const plan = await api.tracksPlan({
+        bvid: data.bvid, cid: data.inspected_part?.cid ?? data.cid, engine, constraints,
+      });
+      if (rev === revision) feedback(result, [engine, "匹配成功", plan.video.codec,
+        plan.video.height && plan.video.height + "p", plan.audio?.codec].filter(Boolean).join(" · "));
+    } catch (err) {
+      if (rev === revision) feedback(result, errorText(err), true);
+    } finally { busy(check, false); }
+  };
+  download.onchange = () => { revision++; feedback(result); };
   const preferences = $$(".preference", panel);
   function update() {
     $("#editing", panel).hidden = purpose.value !== "source";
-    if (support) support.parentElement.hidden = purpose.value !== "space";
+    $("#advice", panel).hidden = selection.video !== null;
+    $('[role="status"]', root).hidden = preferences.length > 0 && selection.video === null;
     $("#advice", panel).textContent = preferences.map(select => {
       const codecs = [...select.options].map(option => option.value);
       const hint = codecHint(codecs, purpose.value, support?.checked, select.value);
@@ -159,6 +211,304 @@ function bindEncoding(panel) {
   }
   panel.onchange = update;
   update();
+}
+
+export function basketDrawer(api, submitted) {
+  const dialog = $("#basket"), draft = $("#draft"), status = $(".feedback", dialog);
+  const preview = $("#basket-preview"), submit = $("#basket-submit"), remove = $("#remove-checked");
+  const prev = $("#basket-prev"), next = $("#basket-next"), report = $("#basket-report");
+  let state = drawerState({ revision: 0, selections: [] });
+  let loading = false, plan, key, restore;
+  const completed = new Set();
+  const view = { page: 1, pageSize: 50, complete: item => completed.has(JSON.stringify(item)) };
+
+  function render() {
+    const count = visibleRows(state, view).filtered.length;
+    const pages = Math.max(1, Math.ceil(count / view.pageSize));
+    view.page = Math.min(pages, view.page);
+    renderDrawer(draft, state, dispatch, view);
+    $("#basket-page").textContent = `${view.page} / ${pages}`;
+    prev.disabled = view.page === 1;
+    next.disabled = view.page === pages;
+    remove.disabled = state.conflict || !state.checked.size;
+    preview.disabled = state.conflict || !state.basket.selections.length;
+    submit.disabled = state.conflict || !plan?.targets.length || Boolean(plan.unresolved.length);
+    const actions = { download: "下载", skip: "已完成", repair: "补件", confirm: "需确认" };
+    report.innerHTML = plan ? `<div class="notice">${Object.entries(plan.counts).map(([name, n]) =>
+      `${actions[name]} ${n}`).join(" · ")}
+      ${plan.unresolved.map(row => `<div class="bad">${esc(row.selection.ref)} · ${esc(row.code)}</div>`).join("")}
+      ${plan.targets.map(row => `<div>${esc(row.ref)} · ${actions[row.action]}
+        ${row.directory ? `<code>${esc(row.directory)}</code>` : ""}</div>`).join("")}</div>` : "";
+  }
+  function replace(basket) {
+    state = drawerState(basket);
+    plan = null;
+    completed.clear();
+    view.page = 1;
+  }
+  async function run(operation) {
+    if (loading) return;
+    loading = true;
+    draft.inert = true;
+    for (const button of [preview, submit, remove, prev, next]) button.disabled = true;
+    feedback(status, "处理中…");
+    try {
+      const result = await operation();
+      feedback(status, result);
+    } catch (err) {
+      if (err.status === 409) {
+        state = updateDrawer(state, { type: "conflict" });
+        plan = restore = null;
+      }
+      feedback(status, err.status === 429 ? "风控冷却中，请稍后手动重试" : errorText(err), true);
+    } finally {
+      loading = false;
+      draft.inert = false;
+      render();
+    }
+  }
+  async function edit(change) {
+    const updated = await api.basketEdit({ revision: state.basket.revision, ...change });
+    replace(updated);
+    restore = null;
+  }
+  async function removeRows(all) {
+    const original = state.basket.selections;
+    // J1 accepts one source per revision. Keep the successful subset undoable on partial failure.
+    const changes = new Map();
+    original.forEach((item, index) => {
+      if (all) changes.set(JSON.stringify(item.source), { source: item.source });
+      else if (state.checked.has(index)) changes.set(index, { source: item.source, item });
+    });
+    const removed = new Set();
+    for (const [key, change] of changes) {
+      await edit({ action: "remove_source", ...change });
+      removed.add(key);
+      if (changes.size > 1) {
+        restore = original.filter((item, index) => removed.has(all ? JSON.stringify(item.source) : index));
+      }
+    }
+  }
+  function dispatch(action) {
+    if (loading) return;
+    if (action.type === "refresh") return run(reload);
+    if (state.conflict) return;
+    if (action.type === "clear") return run(() => removeRows(true));
+    if (action.type === "undo") return run(() => edit(restore ?
+      { action: "add", items: restore } : { action: "undo" }));
+    if (action.type === "removeSource") return run(() => edit({
+      action: "remove_source", source: action.source, item: state.basket.selections[action.index],
+    }));
+    const controls = "button, input";
+    const focus = $$(controls, draft).indexOf(document.activeElement);
+    state = updateDrawer(state, action, view);
+    if (action.type === "unfinished") {
+      view.page = 1;
+      if (!plan) feedback(status, "预览全篮后可识别已完成项");
+    }
+    render();
+    $$(controls, draft)[focus]?.focus();
+  }
+  async function reload() {
+    const basket = await api.basket();
+    if (basket.revision !== state.basket.revision) restore = null;
+    replace(basket);
+  }
+  $("#open-basket").onclick = () => {
+    dialog.showModal();
+    return run(reload);
+  };
+  prev.onclick = () => { view.page--; render(); };
+  next.onclick = () => { view.page++; render(); };
+  remove.onclick = () => run(() => removeRows(false));
+  preview.onclick = () => run(async () => {
+    plan = null;
+    completed.clear();
+    const result = await api.basketPreview({ revision: state.basket.revision });
+    key = Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
+    plan = result;
+    for (const target of plan.targets) {
+      if (target.action === "skip") {
+        for (const item of target.selections) completed.add(JSON.stringify(item));
+      }
+    }
+    return "预览覆盖全篮，勾选仅用于移除";
+  });
+  submit.onclick = () => run(async () => {
+    if (!plan || state.conflict || !plan.targets.length || plan.unresolved.length) return;
+    const receipt = await api.basketSubmit({
+      revision: plan.revision, plan_digest: plan.plan_digest, idempotency_key: key,
+    });
+    plan = null;
+    dialog.close();
+    submitted(receipt);
+  });
+  return items => {
+    if (!items.length || loading) return;
+    if (!dialog.open) dialog.showModal();
+    return run(async () => {
+      await reload();
+      await edit({ action: "add", items });
+      return `已加入暂存篮 · 共 ${state.basket.selections.length} 项`;
+    });
+  };
+}
+
+export function exploreWorkspace(api, stage, inspect) {
+  const root = $("#explore"), browse = $("#browse"), input = $("#source");
+  const message = $(".feedback", $("#inspect"));
+  let navigation, depth = 0, forward = 0, generation = 0;
+  function reset() {
+    generation++;
+    navigation = null;
+    depth = forward = 0;
+    root.hidden = true;
+    root.innerHTML = "";
+    root.inert = false;
+    busy(browse, false);
+  }
+  function rememberScroll() {
+    const list = $(".scroll", root);
+    if (list && navigation) navigation.update({ scroll: Math.max(0, list.scrollTop) });
+  }
+  async function open(request, update = false) {
+    rememberScroll();
+    const rev = ++generation;
+    busy(browse, true);
+    root.inert = true;
+    feedback(message, "正在读取稿件…");
+    try {
+      const result = await api.explore(request);
+      if (rev !== generation) return;
+      const view = { ...result, mid: request.mid };
+      if (!navigation) navigation = new ExploreNavigation(view);
+      else if (!update) {
+        navigation.open(view);
+        depth++;
+        forward = 0;
+      }
+      const page = result.page || result.current?.page || 1;
+      navigation.update({ view, page: Math.min(page, 100) });
+      if (update && !request.page) {
+        const { keyword, since, until } = request;
+        navigation.update({ filters: { keyword, since, until }, scroll: 0 });
+      }
+      feedback(message);
+      root.inert = false;
+      render();
+    } catch (err) {
+      if (rev === generation) feedback(message, errorText(err), true);
+    } finally {
+      if (rev === generation) {
+        root.inert = false;
+        busy(browse, false);
+      }
+    }
+  }
+  function render() {
+    const { view, filters, page, scroll, selected } = navigation.current;
+    const season = view.ugc_season;
+    const rows = [];
+    const selectedKeys = new Set(selected.map(rowKey));
+    function rowKey(item) {
+      return JSON.stringify([item.bvid, item.page, item.cid]);
+    }
+    function row(item, source) {
+      const index = rows.push({ ...item, source }) - 1;
+      const checked = selectedKeys.has(rowKey(item));
+      return `<div class="line">
+        <label class="check grow"><input type="checkbox" data-row="${index}" ${checked ? "checked" : ""}>
+          ${item.page ? "P" + esc(item.page) + " · " : ""}${esc(item.title || item.bvid)}</label>
+        <button data-open="${index}" data-remote>浏览</button>
+        <button data-inspect="${index}" data-remote>解析</button></div>`;
+    }
+    const up = view.mid;
+    root.hidden = false;
+    root.innerHTML = `<div class="between wrap">
+      <h2>${up ? `同 UP 投稿 · 已载入 ${page} 页` : esc(view.title || view.bvid)}</h2>
+      <div class="line"><button id="back" ${depth ? "" : "disabled"}>返回</button>
+        <button id="forward" ${forward ? "" : "disabled"}>前进</button>
+        <button id="end-browse">收起浏览</button></div></div>
+      ${up ? `<form class="line wrap">
+        <label class="grow">标题关键词<input name="keyword" value="${esc(filters.keyword)}"></label>
+        <label>起始日期<input type="date" name="since" value="${esc(filters.since)}"></label>
+        <label>截止日期<input type="date" name="until" value="${esc(filters.until)}"></label>
+        <button>筛选已载入稿件</button></form>` : ""}
+      <div class="scroll stack">
+      ${up ? view.items.map(item => row(item, { kind: "up", mid: up, title: `UP ${up}` })).join("") :
+        `${view.current ? `<strong>当前 P${esc(view.current.page)} · ${esc(view.current.title)}</strong>` : ""}
+        ${view.pages.map(item => row(item, { kind: "parts", title: view.title })).join("")}
+        ${(season?.sections || []).map(section => `<h3>${esc(season.title)} · ${esc(section.title)}</h3>
+          ${section.episodes.map(item => row(item, season.id ?
+            { kind: "ugc_season", list_id: season.id, chapter: section.title, title: season.title } :
+            { kind: "single" })).join("")}`).join("")}`}
+      ${rows.length ? "" : "<p>暂无匹配稿件</p>"}</div>
+      <div class="line wrap">
+        ${view.up ? '<button id="same-up" data-remote>浏览同 UP 投稿</button>' : ""}
+        ${view.next_page ? '<button id="more-up" data-remote>加载下一页</button>' : ""}
+        ${view.limited ? "<small>已达 100 页上限</small>" : ""}
+        <button id="stage-selected"></button></div>`;
+    const list = $(".scroll", root), add = $("#stage-selected", root);
+    $("h2", root).tabIndex = -1;
+    $("h2", root).focus({ preventScroll: true });
+    list.scrollTop = scroll;
+    $("#end-browse", root).onclick = () => { reset(); browse.focus(); };
+    $("#back", root).onclick = () => {
+      rememberScroll();
+      navigation.back();
+      depth--;
+      forward++;
+      render();
+    };
+    $("#forward", root).onclick = () => {
+      rememberScroll();
+      navigation.forward();
+      depth++;
+      forward--;
+      render();
+    };
+    if (view.up) $("#same-up", root).onclick = () => open({ mid: view.up.mid, page: 1 });
+    if (up) {
+      const filter = $("form", root);
+      const request = { mid: up, view_id: view.view_id };
+      filter.onsubmit = event => {
+        event.preventDefault();
+        const values = Object.fromEntries([...new FormData(filter)].filter(([, value]) => value));
+        return open({ ...request, ...values }, true);
+      };
+      if (view.next_page) $("#more-up", root).onclick = () =>
+        open({ ...request, ...filters, page: view.next_page }, true);
+    }
+    function label(count) {
+      add.disabled = !count;
+      add.textContent = `加入暂存篮（${count}）`;
+    }
+    label(selected.length);
+    const boxes = $$("[data-row]", root);
+    for (const box of boxes) box.onchange = () => {
+      const item = rows[box.dataset.row];
+      label(navigation.select(item, box.checked).selected.length);
+      for (const other of boxes) {
+        if (rowKey(rows[other.dataset.row]) === rowKey(item)) other.checked = box.checked;
+      }
+    };
+    add.onclick = () => stage(navigation.current.selected.map(item => ({
+      source: item.source, ref: item.bvid, p: item.page || 1, title: item.title,
+      ...(item.cid && { cid: item.cid }),
+    })));
+    const ref = item => item.bvid + (item.page ? "?p=" + item.page : "");
+    for (const button of $$("[data-open]", root)) button.onclick = () =>
+      open({ input: ref(rows[button.dataset.open]) });
+    for (const button of $$("[data-inspect]", root)) button.onclick = () =>
+      inspect(ref(rows[button.dataset.inspect]));
+  }
+  browse.onclick = () => {
+    const source = input.value.trim();
+    if (!source) return feedback(message, "请输入链接或编号", true);
+    const mid = source.match(/^https:\/\/space\.bilibili\.com\/([1-9]\d*)(?:[/?#]|$)/i)?.[1];
+    return open(mid ? { mid: Number(mid), page: 1 } : { input: source });
+  };
+  return reset;
 }
 
 export function workspace(app) {
@@ -172,6 +522,11 @@ export function workspace(app) {
     toast(`已创建任务 ${data.job_id || ""}`);
     app.show("jobs");
   }
+  const stage = basketDrawer(api, submitted);
+  const resetBrowse = exploreWorkspace(api, stage, source => {
+    input.value = source;
+    form.requestSubmit();
+  });
   for (const root of [$("#workspace"), dialog]) {
     batch($(".batch", root), api, submitted);
     for (const button of $$("[data-tab]", root)) button.onclick = () => {
@@ -179,7 +534,10 @@ export function workspace(app) {
       for (const tab of $$("[data-tab]", root)) tab.setAttribute("aria-pressed", tab === button);
       $("form", root).hidden = isBatch;
       $(".batch", root).hidden = !isBatch;
-      if (root !== dialog) $("#work-grid").hidden = isBatch;
+      if (root !== dialog) {
+        $("#work-grid").hidden = isBatch;
+        $("#explore").hidden = isBatch || !$("#explore").childElementCount;
+      }
     };
   }
   $("#new-task").onclick = () => {
@@ -189,6 +547,7 @@ export function workspace(app) {
   };
   $("form", dialog).onsubmit = event => {
     event.preventDefault();
+    resetBrowse();
     input.value = $("input", dialog).value.trim();
     dialog.close();
     $('[data-tab="link"]', $("#workspace")).click();
@@ -213,6 +572,7 @@ export function workspace(app) {
       <small id="output-path" role="status" hidden></small>${assetFields(preset)}`;
     download.elements.preset.onchange = e => refreshOptions(e.target.value);
     if (current) {
+      download.onchange?.();
       current.sample = null;
       current.target = presetTarget();
       showPath();
@@ -225,11 +585,13 @@ export function workspace(app) {
     return { ...preset, preset: preset.preset_id, root };
   }
   function ready() {
+    $("#stage").disabled = !current?.bvid || current.invalid || submitting;
     for (const btn of $$(".submit button", download)) btn.disabled = !current || current.invalid || submitting;
   }
   function reset() {
     seq++;
     current = null;
+    download.onchange = null;
     showPath();
     feedback(message);
     feedback(plan);
@@ -252,10 +614,10 @@ export function workspace(app) {
       </div>
     </div>${grouped ? "" : specification(data) + encodingPanel(data)}`;
     const panel = $("#encoding", result);
-    if (panel) bindEncoding(panel);
+    if (panel) bindEncoding(panel, data, api, download);
     const image = $("img", result);
     if (image) image.onerror = () => image.remove();
-    current = { source, total, page: data.p_index, sample: data.path_preview, target: presetTarget(data.path_preview) };
+    current = { source, total, bvid: data.bvid, title: data.title, page: data.p_index, sample: data.path_preview, target: presetTarget(data.path_preview) };
     showPath();
     if (grouped || fixedPart || total === 1) {
       result.insertAdjacentHTML("beforeend", `<div class="panel padded stack">
@@ -321,8 +683,23 @@ export function workspace(app) {
     sync();
   }
 
-  input.oninput = reset;
-  $("#example").onclick = () => { reset(); input.value = example; input.focus(); };
+  $("#stage").onclick = () => {
+    if (!current?.bvid || current.invalid) return;
+    if (current.parts === "all" && !current.total) return feedback(plan, "请指定要暂存的分 P 范围", true);
+    const pages = current.parts === "all" ? Array.from({ length: current.total }, (_, i) => i + 1) :
+      current.parts || [Number(current.page) || 1];
+    const { engine, assets, audio_format, audio_policy } = readAssets(download);
+    const overrides = { engine, assets, preset: download.elements.preset.value };
+    if (audio_format) overrides.format = {
+      audio_codec: audio_format === "m4a" ? "aac" : audio_format, audio_policy,
+    };
+    return stage(pages.map(p => ({
+      ref: current.bvid, p, title: current.title, overrides,
+      source: { kind: current.parts ? "parts" : "single" },
+    })));
+  };
+  input.oninput = () => { resetBrowse(); reset(); };
+  $("#example").onclick = () => { resetBrowse(); reset(); input.value = example; input.focus(); };
   form.onsubmit = async e => {
     e.preventDefault();
     reset();

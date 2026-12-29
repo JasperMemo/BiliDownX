@@ -1,3 +1,4 @@
+import { drawerState, updateDrawer } from "../features/basket/basket.js";
 import { active, collection, presets, sampleFields, validatePreset } from "./model.js";
 
 function validateSource(input) {
@@ -42,8 +43,8 @@ export function createMock() {
   const pages = ["蓝调时刻", "海上日出", "穿越山谷", "潮汐与礁石", "星河入夜"].map((part, i) =>
     ({ part, duration: 240 + i * 35 }));
   const entries = titles.slice(1).map((title, i) => ({
-    title, uploader: ["远山影像", "天文笔记", "街巷漫游"][i],
-    assets: [{ kind: "video", abs_path: "D:/Archive/" + title + ".mkv", probe: { height: 2160, codec: "HEVC" } }],
+    archive_id: "archive-" + i, title, uploader: ["远山影像", "天文笔记", "街巷漫游"][i],
+    assets: [{ asset_id: "asset-" + i, kind: "video", abs_path: "D:/Archive/" + title + ".mkv", probe: { height: 2160, codec: "HEVC" } }],
   }));
   const jobs = ["running", "paused", "completed", "failed"].map((status, i) => ({
     job_id: "demo-" + (i + 1), title: titles[i], status, preset: "archive_4k",
@@ -51,6 +52,34 @@ export function createMock() {
     error_message: i === 3 ? "源视频暂不可用" : "",
   }));
   let logged_in = false, polls = 0;
+  let basket = { revision: 0, previous: null, defaults: {}, selections: [] };
+  const receipts = new Map();
+  const videos = titles.map((title, i) => ({ title, bvid: "BV1xx411c7m" + "DEFG"[i] }));
+  const tracks = [
+    { type: "video", id: 80, codecs: "avc1", width: 1920, height: 1080, frame_rate: "30" },
+    { type: "video", id: 80, codecs: "hev1", width: 1920, height: 1080, frame_rate: "30" },
+    { type: "audio", id: 30280, codecs: "mp4a", bandwidth: 128000 },
+  ];
+  function video(input) {
+    validateSource(input.replace(/\?p=\d+$/, ""));
+    const bvid = input.match(/BV1[a-z0-9]{9}/i)?.[0] || videos[0].bvid;
+    const index = Math.max(0, videos.findIndex(row => row.bvid === bvid));
+    const parts = pages.map(({ part }, i) => ({
+      bvid, title: part, page: i + 1, cid: 100 * (index + 1) + i,
+    }));
+    const part = Number(input.match(/[?&]p=(\d+)/)?.[1]);
+    if (part > parts.length) throw Error("分 P 超出范围");
+    return { bvid, title: titles[index], current: parts[part - 1], pages: parts, up: { mid: 42 },
+      ugc_season: { id: 7, title: "山海纪行", sections: [{ title: "外景", episodes: videos }] } };
+  }
+  function enqueue(title) {
+    const job = { job_id: "demo-" + (jobs.length + 1), title, status: "queued", progress_percent: 0 };
+    jobs.unshift(job);
+    return job;
+  }
+  function checkRevision(body) {
+    if (basket.revision !== body.revision) throw Object.assign(Error("暂存篮已变化"), { status: 409 });
+  }
   return async (path, body, method = body === undefined ? "GET" : "POST") => {
     const [route, search] = path.split("?"), query = new URLSearchParams(search);
     switch (route) {
@@ -65,10 +94,64 @@ export function createMock() {
       case "/auth/qr/poll":
         logged_in = ++polls >= 3;
         return { status: logged_in ? "success" : polls === 2 ? "scanned" : "waiting" };
-      case "/inspect":
-        validateSource(body.input);
-        return { ...sampleFields, title: titles[0], bvid: body.input, cover: "/static/art/coast.svg",
+      case "/inspect": {
+        const { bvid, title, current, pages: parts } = video(body.input);
+        const part = current || parts[0];
+        return { ...sampleFields, title, bvid, cover: "/static/art/coast.svg", tracks,
+          p_index: part.page, cid: part.cid, inspected_part: { ...part, explicit: Boolean(current) },
           duration_sec: 1550, pages, available_qualities: [120, 80, 64, 32] };
+      }
+      case "/explore": {
+        if (body.input) return video(body.input);
+        const loaded = body.page || Number(body.view_id);
+        return { page: loaded, next_page: loaded < 2 ? 2 : null, view_id: String(loaded),
+          items: videos.slice(0, loaded * 2).filter(row => row.title.includes(body.keyword || "")) };
+      }
+      case "/tracks/plan":
+        return { video: { codec: body.constraints.codec || "AVC", height: 1080 },
+          audio: body.constraints.audio_id ? { codec: "AAC" } : null };
+      case "/basket": return structuredClone(basket);
+      case "/basket/edit": {
+        checkRevision(body);
+        if (body.action === "add") {
+          const { selections, defaults } = basket;
+          const unique = new Map([...selections, ...body.items].map(item => [JSON.stringify(item), item]));
+          basket = { revision: basket.revision + 1, defaults, previous: { selections, defaults },
+            selections: [...unique.values()] };
+        } else {
+          const index = body.item && basket.selections.findIndex(item =>
+            JSON.stringify(item) === JSON.stringify(body.item));
+          const action = body.action === "remove_source" ? { type: "removeSource", source: body.source, index } :
+            { type: body.action };
+          basket = updateDrawer(drawerState(basket), action).basket;
+        }
+        return structuredClone(basket);
+      }
+      case "/basket/preview": {
+        checkRevision(body);
+        const targets = basket.selections.map(item => ({ ref: item.ref, selections: [item],
+          action: item.ref === videos[1].bvid ? "skip" : "download" }));
+        const skip = targets.filter(row => row.action === "skip").length;
+        return { revision: basket.revision, plan_digest: "demo-" + basket.revision,
+          targets, unresolved: [], counts: { download: targets.length - skip, skip } };
+      }
+      case "/basket/submit":
+        checkRevision(body);
+        if (!receipts.has(body.idempotency_key)) {
+          receipts.set(body.idempotency_key, enqueue(`暂存篮 · ${basket.selections.length} 项`));
+        }
+        return receipts.get(body.idempotency_key);
+      case "/library/locate": {
+        const entry = entries.find(row => row.assets[0].asset_id === body.asset_id);
+        if (body.candidates) return { ...body, archive_id: entry.archive_id,
+          status: body.candidates.length > 1 ? "multiple" : "matched" };
+        entry.assets[0].abs_path = "D:/Archive/" + body.relative_path;
+        return {};
+      }
+      case "/library/repair":
+        if (body.plan_digest) return enqueue("补齐附件 · " + body.archive_id);
+        return { archive_id: body.archive_id, plan_digest: "demo", primary_verified: true,
+          items: [{ kind: "cover", format: "jpg", expected: true, can_repair: true, action: "fetch_remote" }] };
       case "/batch/validate": return manifest(body);
       case "/jobs":
       case "/batch/submit": {
@@ -83,9 +166,8 @@ export function createMock() {
         }
         const batch = route === "/batch/submit" ? manifest(body) : null;
         if (body.dry_run) return { accepted_inputs: 1, max_items: body.max_items || 1000, preview: body.inputs[0] };
-        const job = { job_id: "demo-" + (jobs.length + 1), title: batch ? "批量归档 · " + batch.accepted_inputs + " 项" : body.inputs[0],
-          status: "queued", preset: body.preset, progress_percent: 0 };
-        jobs.unshift(job);
+        const job = enqueue(batch ? "批量归档 · " + batch.accepted_inputs + " 项" : body.inputs[0]);
+        job.preset = body.preset;
         return job;
       }
       case "/library":

@@ -49,17 +49,19 @@
     </div>
     <section id="workspace" aria-label="视频解析" hidden>
       <div class="panel source">
-        <div class="tabs">
+        <div class="tabs wrap">
           <button data-tab="link" aria-pressed="true"><span data-icon="link"></span>链接解析</button>
           <button data-tab="batch" aria-pressed="false"><span data-icon="files"></span>Manifest 批量导入</button>
+          <button id="open-basket" aria-haspopup="dialog">暂存篮</button>
         </div>
         <form id="inspect">
-          <div class="line">
+          <div class="line wrap">
             <label class="input-icon grow">
               <span data-icon="link"></span>
               <input id="source" name="source" required maxlength="2048" autocomplete="off"
                 aria-label="视频链接或编号" placeholder="粘贴 B 站链接，或输入 BV / AV 号">
             </label>
+            <button type="button" id="browse" data-remote>浏览</button>
             <button class="primary" data-remote><span data-icon="search"></span>解析</button>
           </div>
           <div class="hint">支持 BV / AV 号、视频、合集、UP 主主页和收藏夹 <button type="button" class="text" id="example">填入示例</button></div>
@@ -67,6 +69,7 @@
         </form>
         <div class="batch" hidden></div>
       </div>
+      <section id="explore" class="panel padded stack" aria-label="浏览稿件" hidden></section>
       <div id="work-grid" class="grid">
         <div id="result" aria-live="polite"></div>
         <form id="download" class="panel padded stack">
@@ -81,6 +84,7 @@
             </div>
           </details>
           <div role="status" class="feedback"></div>
+          <button type="button" id="stage" disabled>加入暂存篮</button>
           <div class="line submit">
             <button value="check"><span data-icon="check"></span>试跑校验</button>
             <button value="go" class="primary grow" data-remote><span data-icon="download"></span>立即下载</button>
@@ -93,6 +97,20 @@
     <section id="settings" aria-label="预设与设置" hidden></section>
     <noscript>请启用 JavaScript 以使用本地控制台。</noscript>
   </main>
+  <dialog id="basket" aria-label="暂存篮">
+    <div class="between"><strong>跨来源暂存</strong><button data-close aria-label="关闭暂存篮">关闭</button></div>
+    <div id="draft"></div>
+    <div class="line wrap">
+      <button id="basket-prev">上一页</button><span id="basket-page"></span><button id="basket-next">下一页</button>
+      <button id="remove-checked">移除勾选项</button>
+    </div>
+    <div class="feedback" role="status"></div>
+    <div id="basket-report"></div>
+    <div class="line wrap">
+      <button id="basket-preview" data-remote disabled>预览全篮</button>
+      <button id="basket-submit" class="primary" data-remote disabled>提交全篮</button>
+    </div>
+  </dialog>
   <dialog id="create" aria-labelledby="create-title">
     <div class="between"><h2 id="create-title">新建任务</h2><button class="quiet" data-close aria-label="关闭"><span data-icon="close"></span></button></div>
     <div class="tabs">
