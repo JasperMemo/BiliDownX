@@ -18,7 +18,9 @@ for (const button of $$("[data-close]")) button.onclick = () => button.closest("
 
 let until = 0, timer;
 function status(info, code) {
-  const end = code === 429 && info?.next_retry ? info.next_retry * 1000 : riskUntil(info, code);
+  const end = code === 429 ?
+    (info?.next_retry ? info.next_retry * 1000 : Date.now() + (Number(info?.retry_after_sec) || 60) * 1000) :
+    riskUntil(info, code);
   if (end <= until) return;
   until = end;
   const banner = $("#risk");

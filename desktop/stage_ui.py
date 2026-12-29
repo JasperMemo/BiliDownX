@@ -10,6 +10,11 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = (
+    "features/explore/navigation.mjs",
+    "features/basket/basket.js",
+    "features/relocate/relocate.js",
+    "features/repair/repair.js",
+    "features/tracks/tracks.mjs",
     "js/api.js",
     "js/app.js",
     "js/archive.js",
@@ -55,7 +60,9 @@ def resources(root):
         for name in sorted(files):
             if re.fullmatch(r"[\w-]+\.(?:m?js|css|svg|png|webp)", name) and not EXCLUDED.search(name):
                 source = directory / name
-                yield "static/" + source.relative_to(web).as_posix(), source
+                relative = source.relative_to(web).as_posix()
+                if relative not in STATIC:
+                    yield "static/" + relative, source
 
 
 def stage_ui(output, root=ROOT):

@@ -8,6 +8,7 @@ WEB = Path(__file__).resolve().parent
 BRAND = WEB.parent / "assets" / "brand"
 TYPES = {
     ".html": "text/html; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
@@ -15,11 +16,21 @@ TYPES = {
     ".ico": "image/x-icon",
 }
 FILES = {"/": WEB / "index.html"}
+for module in (
+    "features/explore/navigation.mjs",
+    "features/basket/basket.js",
+    "features/relocate/relocate.js",
+    "features/repair/repair.js",
+    "features/tracks/tracks.mjs",
+):
+    FILES["/static/" + module] = WEB / module
 for prefix, directory in (("/static/", WEB), ("/assets/brand/", BRAND)):
     FILES.update(
         (prefix + path.relative_to(directory).as_posix(), path)
         for path in directory.rglob("*")
-        if path.suffix in TYPES and path.resolve().is_relative_to(directory)
+        if path.suffix in TYPES
+        and "features" not in path.relative_to(directory).parts
+        and path.resolve().is_relative_to(directory)
     )
 
 

@@ -47,8 +47,19 @@ export class Client {
     return this.request("/bootstrap");
   }
 
+  explore(body) { return this.request("/explore", body); }
+  basket() { return this.request("/basket"); }
+  basketEdit(body) { return this.request("/basket/edit", body); }
+  basketPreview(body) { return this.request("/basket/preview", body); }
+  basketSubmit(body) { return this.request("/basket/submit", body); }
+  libraryLocate(body) { return this.request("/library/locate", body); }
+  libraryRepair(body) { return this.request("/library/repair", body); }
+  tracksPlan(body) { return this.request("/tracks/plan", body); }
+
   async request(path, body, method = body === undefined ? "GET" : "POST") {
     const remote = ["/inspect", "/auth/qr/start", "/auth/qr/poll", "/batch/submit"].includes(path) ||
+      ["/basket/preview", "/basket/submit"].includes(path) ||
+      (path === "/explore" && (body.input || !body.view_id || body.page)) ||
       (path === "/jobs" && body && !body.dry_run) || path.endsWith("/resume");
     if (remote && this.cooling?.()) {
       throw new ApiError({ message: "风控冷却中，请稍后手动重试" });
