@@ -86,6 +86,9 @@ jobs:
           }
       - name: Validate scripts/packaging/tools.lock.json for all native targets
         run: uv run --locked python src/kilidown/adapters/downloaders/tools.py
+      - name: Exercise synthetic media policy before requiring a staged bundle
+        if: runner.os == 'Windows'
+        run: uv run --locked pytest -q tests/test_r0.py
       - name: Require verified Windows media pair before full tests
         if: runner.os == 'Windows'
         run: |
