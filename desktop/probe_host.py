@@ -104,12 +104,31 @@ class Probe:
             connection.close()
 
     def exercise(self):
-        for path in ("/api/bootstrap", "/api/health", "/api/jobs", "/api/library", "/api/jobs/x/events"):
+        for path in (
+            "/api/bootstrap",
+            "/api/health",
+            "/api/auth/status",
+            "/api/jobs",
+            "/api/library",
+            "/api/jobs/x/events",
+        ):
             for session in (None, "wrong"):
                 self.request(path, headers={"X-Kilidown-Session": session}, expected=403)
         self.request("/api/health", headers={"Host": "127.0.0.1:1"}, expected=403)
         token = self.request("/api/bootstrap")["csrf_token"]
         fields = {"X-Kilidown-Token": token, "Origin": self.origin}
+        check("logged_in" in self.request("/api/auth/status"), "auth status")
+        self.request("/api/inspect", expected=403)
+        self.request("/api/auth/status", headers=fields, body={}, expected=403)
+        self.request("/api/jobs/x/run", headers=fields, body={}, expected=403)
+        self.request("/api/inspect", headers={"Origin": self.origin}, body={}, expected=403)
+        # Trigger input validation without contacting an external service.
+        self.request("/api/inspect", headers=fields, body={}, expected=400)
+        batch = self.request(
+            "/api/batch/validate", headers=fields, body={"manifest": {"items": ["AV1"]}}
+        )
+        check(batch["status"] == "dry_run", "batch validation")
+        self.request("/api/jobs/missing/retry_failed", headers=fields, body={}, expected=404)
         for change in (
             {"Origin": None},
             {"Origin": "http://localhost"},
