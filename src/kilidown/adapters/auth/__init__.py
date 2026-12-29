@@ -172,32 +172,31 @@ def identity(nav):
     }
 
 
-def login(vault, client, display=None):
-    import segno
+QR_BASE = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
 
-    generation = vault.session()["generation"]
-    base = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
-    qr = client.json(base + "generate", {"source": "main-fe-header"})
-    require(
-        urlsplit(qr["url"]).hostname
-        in {"account.bilibili.com", "passport.bilibili.com", "www.bilibili.com"}
-        and qr["url"].startswith("https://"),
-        "AUTH_REQUIRED",
-    )
-    if display:
-        display(qr["url"])
-    else:
-        require(sys.stderr.isatty(), "AUTH_REQUIRED", "Use an interactive local terminal")
-        segno.make(qr["url"]).terminal(out=sys.stderr, compact=True)
-        print("请使用哔哩哔哩 App 扫描上方二维码登录（180 秒内有效）...", file=sys.stderr, flush=True)
-    end = time.monotonic() + 180
-    while time.monotonic() < end:
-        time.sleep(2)
-        r = client.json(base + "poll", {"qrcode_key": qr["qrcode_key"], "source": "main-fe-header"})
+
+class QRLogin:
+    def __init__(self, vault, client):
+        self.vault = vault
+        self.client = client
+        self.generation = vault.session()["generation"]
+        qr = client.json(QR_BASE + "generate", {"source": "main-fe-header"})
+        self.url = qr["url"]
+        require(
+            urlsplit(self.url).hostname
+            in {"account.bilibili.com", "passport.bilibili.com", "www.bilibili.com"}
+            and self.url.startswith("https://"),
+            "AUTH_REQUIRED",
+        )
+        self.key = qr["qrcode_key"]
+        self.expires = time.monotonic() + 180
+
+    def poll(self):
+        require(time.monotonic() < self.expires, "AUTH_EXPIRED", "QR expired")
+        client = self.client
+        r = client.json(QR_BASE + "poll", {"qrcode_key": self.key, "source": "main-fe-header"})
         if r["code"] in (86101, 86090):
-            if r["code"] == 86090 and not display:
-                print("已扫码，请在哔哩哔哩客户端确认登录。", file=sys.stderr)
-            continue
+            return {"status": "waiting" if r["code"] == 86101 else "scanned"}
         require(r["code"] == 0, "AUTH_EXPIRED", "QR expired or rejected")
         query = parse_qs(urlsplit(r.get("url", "")).query)
         cookies = {k: v[0] for k, v in query.items() if k in COOKIE_NAMES and v}
@@ -207,8 +206,28 @@ def login(vault, client, display=None):
         require(cookies.get("SESSDATA"), "AUTH_REQUIRED", "QR returned no session")
         client.cookies = cookies
         nav = client.nav()
-        vault.save(
-            {"cookies": cookies, "refresh_token": r.get("refresh_token"), **identity(nav)}, generation
+        self.vault.save(
+            {"cookies": cookies, "refresh_token": r.get("refresh_token"), **identity(nav)},
+            self.generation,
         )
-        return vault.status()
-    raise Failure("AUTH_EXPIRED", "QR expired")
+        return {"status": "authenticated", **self.vault.status()}
+
+
+def login(vault, client, display=None):
+    import segno
+
+    session = QRLogin(vault, client)
+    if display:
+        display(session.url)
+    else:
+        require(sys.stderr.isatty(), "AUTH_REQUIRED", "Use an interactive local terminal")
+        segno.make(session.url).terminal(out=sys.stderr, compact=True)
+        print("请使用哔哩哔哩 App 扫描上方二维码登录（180 秒内有效）...", file=sys.stderr, flush=True)
+    while True:
+        time.sleep(2)
+        result = session.poll()
+        status = result.pop("status")
+        if status == "authenticated":
+            return result
+        if status == "scanned" and not display:
+            print("已扫码，请在哔哩哔哩客户端确认登录。", file=sys.stderr)

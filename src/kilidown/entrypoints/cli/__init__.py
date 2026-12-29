@@ -35,10 +35,14 @@ def parse(args):
         "presets": "list show render-path save create update",
         "worker": "run",
         "mcp": "serve",
+        "web": "serve",
     }.items():
         group = top.add_parser(name).add_subparsers(dest="op", required=True)
         for op in subcommands.split():
             sub = group.add_parser(op)
+            if name == "web":
+                sub.add_argument("--host", choices=["127.0.0.1"], default="127.0.0.1")
+                sub.add_argument("--port", type=int, default=8765)
             if name == "auth":
                 if op == "login":
                     sub.add_argument("--qr", required=True, action="store_true")
@@ -207,6 +211,11 @@ def dispatch(a, stream, start):
     op = getattr(a, "op", None)
     if cmd == "doctor":
         return doctor()
+    if cmd == "web":
+        from kilidown.entrypoints.web import serve
+
+        serve(a.host, a.port)
+        return None
     if cmd == "mcp":
         from kilidown.entrypoints.mcp import serve
 
@@ -345,7 +354,7 @@ def main():
         command = " ".join(filter(None, [a.cmd, getattr(a, "op", None)]))
         require(not stream or command in ("get", "batch submit", "jobs watch"))
         data = dispatch(a, stream, start)
-        if stdio:
+        if stdio or a.cmd == "web":
             return
         if command in (
             "inspect",

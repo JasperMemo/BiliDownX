@@ -473,7 +473,9 @@ dependencies = [
     { name = "pywin32", marker = "sys_platform == 'win32'" },
     { name = "pyyaml" },
     { name = "segno" },
+    { name = "starlette" },
     { name = "typer" },
+    { name = "uvicorn" },
     { name = "yt-dlp" },
     { name = "yutto" },
 ]
@@ -498,7 +500,9 @@ requires-dist = [
     { name = "pywin32", marker = "sys_platform == 'win32'", specifier = ">=311" },
     { name = "pyyaml", specifier = ">=6.0.3,<7" },
     { name = "segno", specifier = ">=1.6.6" },
+    { name = "starlette", specifier = ">=1.11.2,<2" },
     { name = "typer", specifier = ">=0.16,<1" },
+    { name = "uvicorn", specifier = ">=0.58,<1" },
     { name = "yt-dlp", specifier = "==2026.12.12" },
     { name = "yutto", specifier = "==2.3.1" },
 ]
