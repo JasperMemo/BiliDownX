@@ -18,7 +18,7 @@ for (const button of $$("[data-close]")) button.onclick = () => button.closest("
 
 let until = 0, timer;
 function status(info, code) {
-  const end = riskUntil(info, code);
+  const end = code === 429 && info?.next_retry ? info.next_retry * 1000 : riskUntil(info, code);
   if (end <= until) return;
   until = end;
   const banner = $("#risk");
@@ -27,7 +27,7 @@ function status(info, code) {
     banner.hidden = seconds <= 0;
     document.body.classList.toggle("cooling", !banner.hidden);
     if (banner.hidden) clearInterval(timer);
-    else banner.textContent = `触发风控，远端操作暂停 · 剩余 ${seconds} 秒。冷却结束后请手动重试。`;
+    else banner.textContent = `触发风控，远端操作暂停 · 剩余 ${seconds} 秒。等待自动重试的子项会自行恢复，手动操作请在冷却结束后重试。`;
   }
   clearInterval(timer);
   timer = setInterval(tick, 1000);
@@ -35,7 +35,7 @@ function status(info, code) {
 }
 const api = new Client(globalThis.fetch, status);
 api.cooling = () => Date.now() < until;
-const app = { api, show, refreshAccount, refreshPresets };
+const app = { api, show, refreshAccount, refreshPresets, pendingJobs: new Set() };
 const account = $("#account"), login = $("#login"), renew = $("#renew");
 let qrSession = 0, pollTimer;
 function stopQR() {

@@ -3,6 +3,7 @@
 import json
 import math
 import random
+import re
 import sqlite3
 import time
 import uuid
@@ -13,8 +14,44 @@ import win32api
 import win32con
 import win32file
 
+from kilidown.adapters.auth import redact
 from kilidown.core.template import home, within
 from kilidown.domain import Failure, aggregate_state, digest, require
+
+_WORK_STAGES = (
+    "accepted",
+    "resolving",
+    "expanding",
+    "probing",
+    "downloading",
+    "verifying",
+    "transcoding",
+    "assets",
+    "staging",
+    "staged",
+    "validated",
+    "publishing",
+)
+
+
+def _error_json(c, input_id, status, error):
+    if not error:
+        return None
+    data = error.data()
+    payload = {key: data[key] for key in ("code", "message", "retryable", "retry_after_sec")}
+    message = payload["message"]
+    if redact(message) != message or re.search(
+        r"(?i)token|authorization|bearer|password|credential|dedeuserid|\bsid\s*=", message
+    ):
+        payload["message"] = "[redacted]"
+    if status == "failed":
+        stage = c.execute("SELECT stage FROM job_inputs WHERE input_id=?", (input_id,)).fetchone()[0]
+        explicit = data.get("failed_stage")
+        if explicit in _WORK_STAGES:
+            stage = explicit
+        if stage in _WORK_STAGES:
+            payload["failed_stage"] = stage
+    return json.dumps(payload)
 
 
 def uid():
@@ -380,6 +417,7 @@ class Store:
                 status = "cancelled"
             if desired == "pause" and status == "retry_wait":
                 status = "paused"
+            error_json = _error_json(c, t["input_id"], status, error)
             for asset in assets:
                 previous = c.execute(
                     "SELECT abs_path FROM downloaded_assets WHERE asset_id=?", (asset["asset_id"],)
@@ -406,7 +444,7 @@ class Store:
                 (
                     status,
                     status,
-                    json.dumps(error.data()) if error else None,
+                    error_json,
                     json.dumps(warnings),
                     time.time() + error.retry_after_sec if status == "retry_wait" else 0,
                     t["input_id"],

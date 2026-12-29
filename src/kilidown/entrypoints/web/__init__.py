@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import math
 import re
 import secrets
 import sqlite3
 import threading
+import time
 from importlib.metadata import version
 from pathlib import Path
 from typing import Literal
@@ -32,6 +34,15 @@ from kilidown.domain import TERMINAL, Failure, State, require
 from kilidown.schemas import DTO, Builtin, Overrides, Preset, Request, RequestKey
 
 HOST = "127.0.0.1"
+
+
+class RetryCounts(DTO):
+    failed: int = Field(ge=0, strict=True)
+    cancelled: int = Field(ge=0, strict=True)
+
+
+class Retry(DTO):
+    expected: RetryCounts | None = None
 
 
 class Inspect(DTO):
@@ -110,7 +121,10 @@ class Login:
 
 
 def error(exc, status):
-    return JSONResponse({"ok": False, "error": exc.data()}, status_code=status)
+    info = exc.data()
+    if status == 429:
+        info["next_retry"] = time.time() + exc.retry_after_sec
+    return JSONResponse({"ok": False, "error": info}, status_code=status)
 
 
 async def http_error(request, exc):
@@ -293,10 +307,26 @@ def create_app(client=None, root=None):
         )
         return client.batch(manifest, key=body.idempotency_key, dry_run=body.dry_run)
 
+    def job_snapshot(job_id, *, detail="summary", cursor=0, limit=100):
+        data = client.status(job_id, detail=detail, cursor=cursor, limit=limit)
+        if detail != "summary":
+            return data
+        # Aggregate over every input, including those beyond the SDK's item page.
+        totals = client.store.one(
+            """SELECT CASE WHEN min(coalesce(estimated_bytes, 0)) > 0
+                           THEN sum(estimated_bytes) END AS estimated_bytes,
+                      min(CASE WHEN status='retry_wait' AND next_retry>0
+                               THEN next_retry END) AS next_retry
+               FROM job_inputs LEFT JOIN transfer_progress USING(input_id)
+               WHERE job_id=?""",
+            (job_id,),
+        )
+        return data | totals
+
     def job(query=None, *, job_id):
         params = dict(query or {})
         require(params.keys() <= {"limit", "cursor", "detail"})
-        data = client.status(
+        data = job_snapshot(
             job_id,
             detail=params.get("detail", "items"),
             cursor=int(params.get("cursor", 0)),
@@ -309,7 +339,7 @@ def create_app(client=None, root=None):
 
     async def events(request):
         job_id = request.path_params["job_id"]
-        first = await run_in_threadpool(client.status, job_id)
+        first = await run_in_threadpool(job_snapshot, job_id)
 
         async def stream():
             snapshot = first
@@ -322,7 +352,7 @@ def create_app(client=None, root=None):
                 if await request.is_disconnected():
                     return
                 await asyncio.sleep(1)
-                snapshot = await run_in_threadpool(client.status, job_id)
+                snapshot = await run_in_threadpool(job_snapshot, job_id)
 
         return StreamingResponse(
             stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"}
@@ -347,6 +377,24 @@ def create_app(client=None, root=None):
         )
         return save_preset(body.preset_id, body.base, changes, op="update" if name else "create")
 
+    retry_lock = threading.Lock()
+
+    def retry_failed(body, job_id):
+        # Serialize the summary check and SDK call across concurrent browser requests.
+        with retry_lock:
+            job = client.status(job_id)
+            counts = job["counts"]
+            affected = {state: counts.get(state, 0) for state in ("failed", "cancelled")}
+            require(job["status"] in TERMINAL and any(affected.values()), "CONFLICT")
+            if body.expected:
+                require(body.expected.model_dump() == affected, "CONFLICT")
+            risk = client.store.risk()
+            now = time.time()
+            wait = max(min(risk["cooldown_until"] - now, 900), min(risk["probe_until"] - now, 45))
+            if wait > 0:
+                raise Failure(risk["code"] or "COOLDOWN", "风控冷却中，请稍后手动重试", math.ceil(wait))
+            return client.control(job_id, "retry_failed") | {"affected": affected}
+
     def control(body, job_id, action):
         require(action in ("pause", "resume", "cancel"), "NOT_FOUND")
         return client.control(job_id, action)
@@ -370,6 +418,7 @@ def create_app(client=None, root=None):
         api("jobs", submit, Job),
         api("jobs/{job_id}", job, query=True),
         Route("/api/jobs/{job_id}/events", events),
+        api("jobs/{job_id}/retry_failed", retry_failed, Retry),
         api("jobs/{job_id}/{action}", control, DTO),
         api("batch/validate", lambda body: batch(body, validate=True), Batch),
         api("batch/submit", lambda body: batch(body, validate=False), Batch),
