@@ -50,14 +50,16 @@ def doctor():
     from mcp.server.mcpserver import Context, MCPServer
 
     from kilidown.adapters.downloaders import binary
+    from kilidown.adapters.downloaders.tools import resolve_tools_with_versions
     from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
     from kilidown.core.template import home, local_environment, root_for
 
     require(safe_sqlite(), "SQLITE_UNSAFE", sqlite3.sqlite_version)
     store = Store()
-    binaries = {}
-    for name in ("ffmpeg", "ffprobe", "yutto", "yt-dlp"):
-        args = [binary(name), "-version" if name.startswith("ff") else "--version"]
+    paths, versions = resolve_tools_with_versions()
+    binaries = {name: {"path": str(path), "version": versions[name]} for name, path in paths.items()}
+    for name in ("yutto", "yt-dlp"):
+        args = [binary(name), "--version"]
         if name == "yutto":
             # Do not pick up a user configuration in a health check.
             args = [

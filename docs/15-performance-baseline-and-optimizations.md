@@ -117,3 +117,16 @@ uv run --locked python scripts/perf/benchmark.py --rounds 3 --json
 | 5. 登录并发，中高 | 访客状态 25.6 ms。代码显示 Login.start 与 poll 在同一把锁中做远端请求，logout 也依赖此锁。扫码耗时待测。 | `src/kilidown/entrypoints/web/__init__.py` 和 `src/kilidown/adapters/auth/__init__.py` 拆出锁外请求与锁内提交，保存前核对会话 ID 和凭据代次，合并同一会话的并发轮询。缩短刷新与退出排队。 | 模拟慢轮询、重复刷新及退出竞态，断言旧响应无法写回、同会话只有一次在途查询。 |
 | 6. 任务页与后台负载，中 | 空库 jobs 8.4 ms。`web/js/jobs.js` 的 load 遍历所有分页再为可见任务逐条取摘要，活跃任务触发 3.5 秒刷新。 | `web/js/jobs.js`、`src/kilidown/entrypoints/web/__init__.py` 和 `src/kilidown/core/client.py` 实现服务端状态筛选和可见页摘要，隐藏时暂停定时刷新，恢复时补一次同步。减少大库请求、DOM 重绘及后台唤醒。 | 合成多页混合状态任务，对比请求数、切页首绘、隐藏时 CPU 与工作集，核对筛选、SSE 断线及终态。 |
 | 7. onedir 体积，中 | 两个开发版媒体工具共 461,941,248 B，明显超过 Python 依赖目录总量。PIL、cryptography、yt_dlp 为前三大目录。 | 按 `docs/08-packaging-and-distribution-adr.md` 和 `docs/12-ffmpeg-bundle-and-license-audit.md` 在 `pyproject.toml` 锁定的运行依赖上做冻结清单审计。优先对比合规的精简双件构建，核对 pythonwin、_pytest 等是否被误收集，复用 `desktop/stage_ui.py`。收益以实际收集文件差额计。 | 对照 onedir 文件明细、签名及许可证，运行 doctor、封面、字幕、两引擎、媒体探测与混流用例，复测冷启动。 |
+
+## 优化前后实测对比
+
+2026-12-30 在同一 Windows 工作树、同一虚拟环境中，先对 `0adea3b` 复测，再对本次改动运行相同的 `uv run --locked python scripts/perf/benchmark.py --rounds 3 --json`。下表以本次复测为对照，前文保留首次基线。单位为 ms，三轮的 P95 即最大样本。
+
+| 指标 | 优化前三轮 | 优化后三轮 | 中位数变化 | P95 变化 |
+| --- | --- | --- | --- | --- |
+| `doctor_cold` | 4298.610、3968.447、3924.706 | 2878.949、2888.309、3050.016 | 3968.447 → 2888.309（降低 27.2%） | 4298.610 → 3050.016 |
+| `doctor_warm` | 3915.729、4102.656、3867.843 | 2911.858、2935.163、2969.688 | 3915.729 → 2935.163（降低 25.0%） | 4102.656 → 2969.688 |
+
+两次另用 `sys.addaudithook` 统计单轮 `doctor()` 的 `subprocess.Popen` 事件。ffmpeg、ffprobe 各从 9 次降至 2 次，合计少启动 14 个进程。两次返回的四个工具路径和版本首行均一致。每轮只解析一对工具，先完成锁文件、路径、大小、适用的 SHA-256 和架构检查，再各执行一次 `-version` 与 `-formats`，通过版本、构建配置和能力检查后复用版本首行。下一轮重新校验，回归测试覆盖同大小篡改、版本错误和能力缺失。
+
+本次只调整第 1 项。其余建议涉及其他入口、并发状态或发行构建。Sidecar 的 `health` 中位数从 288.273 ms 变为 303.599 ms，仍逐次完整预检。三轮顺序测量仅反映本机开发态样本，未测发行包大文件哈希耗时。
