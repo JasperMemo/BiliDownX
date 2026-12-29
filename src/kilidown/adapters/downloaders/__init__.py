@@ -104,12 +104,18 @@ class Engine:
         self.store = store
 
     def execute(self, media, work, preset, cookies, tick):
-        from kilidown.core.template import within
-
         cfg = PRESETS[preset]
         require(cfg["mode"] != "assets_only")
         if preset == "archive_4k":
             require(cookies.get("SESSDATA"), "AUTH_REQUIRED")
+        with self.vault.credentials(self.name, cookies) as access:
+            access.require_guest(self.name)
+            return self._execute_guest(media, work, preset, access, tick)
+
+    def _execute_guest(self, media, work, preset, access, tick):
+        from kilidown.core.template import within
+
+        cfg = PRESETS[preset]
         for p in work.rglob("*"):
             within(work, p)
         result = work / ("media." + cfg["container"])
@@ -127,18 +133,17 @@ class Engine:
                     raise
                 result.rename(work / ("invalid-" + str(time.time_ns()) + "." + cfg["container"]))
         complete.unlink(missing_ok=True)
-        with self.vault.credentials(self.name, cookies) as path:
-            args = self.argv(media, work, preset, path)
-            if self.name == "yutto":
-                args = [
-                    sys.executable,
-                    "-B",
-                    "-I",
-                    "-m",
-                    "kilidown.adapters.downloaders.yutto_cli",
-                    *args[1:],
-                ]
-            run_tree(args, work, tick, self.store)
+        args = self.argv(media, work, preset, access)
+        if self.name == "yutto":
+            args = [
+                sys.executable,
+                "-B",
+                "-I",
+                "-m",
+                "kilidown.adapters.downloaders.yutto_cli",
+                *args[1:],
+            ]
+        run_tree(args, work, tick, self.store)
         require(within(work, result).is_file(), "VERIFY", "Missing expected media output")
         with complete.open("x") as f:
             f.write(str(result.stat().st_size))
@@ -148,7 +153,10 @@ class Engine:
 class YuttoAdapter(Engine):
     name = "yutto"
 
-    def argv(self, media, work, preset, path):
+    def argv(self, media, work, preset, access):
+        from .yutto_cli import check_access
+
+        check_access(access)
         from kilidown.core.template import within
 
         config = work / "isolated.toml"
@@ -162,8 +170,6 @@ class YuttoAdapter(Engine):
             media.url,
             "--config",
             str(config),
-            "--auth-file",
-            str(path),
             "--proxy",
             "no",
             "--dir",
@@ -211,7 +217,10 @@ class YuttoAdapter(Engine):
 class YtDlpAdapter(Engine):
     name = "yt_dlp"
 
-    def argv(self, media, work, preset, path):
+    def argv(self, media, work, preset, access):
+        from .yt_dlp_cli import check_access
+
+        check_access(access)
         args = [
             binary("yt-dlp"),
             "--ignore-config",
@@ -223,8 +232,6 @@ class YtDlpAdapter(Engine):
             "BiliBili",
             "--proxy",
             "",
-            "--cookies",
-            str(path),
             "--continue",
             "--no-overwrites",
             "--retries",

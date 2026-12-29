@@ -1,4 +1,4 @@
-"""Current-user, local-only DPAPI storage. Never persist an engine's mutable cookie jar."""
+"""Local platform vaults and credential-free external engine access."""
 
 import json
 import logging
@@ -8,17 +8,10 @@ import sys
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from urllib.parse import parse_qs, urlsplit
 
-import pywintypes
-import win32api
-import win32con
-import win32crypt
-import win32file
-import win32security as sec
-
 from kilidown.core.spawner import FileLock
-from kilidown.core.template import home, within
 from kilidown.domain import Failure, require
 
 COOKIE_NAMES = ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "buvid3", "buvid4", "sid")
@@ -46,10 +39,19 @@ def secure_logs():
 
 
 def private_dir():
+    require(sys.platform == "win32", "VAULT", "Windows private directory required")
+    import pywintypes
+    import win32api
+    import win32con
+    import win32file
+    import win32security as sec
+
+    from kilidown.core.template import home, within
+
     parent = home()
     parent.mkdir(parents=True, exist_ok=True)
     path = within(parent, parent / "private")
-    token = win32security_token()
+    token = sec.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
     try:
         sid = sec.GetTokenInformation(token, sec.TokenUser)[0]
     finally:
@@ -79,16 +81,44 @@ def private_dir():
     return path
 
 
-def win32security_token():
-    return sec.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+@dataclass(frozen=True, slots=True)
+class EngineAccess:
+    """Only the access decision crosses the adapter boundary."""
+
+    engine: str
+    authenticated: bool
+
+    def require_guest(self, engine):
+        require(engine == self.engine, "VAULT")
+        require(
+            not self.authenticated,
+            "LOGIN_MEMORY_HANDOFF_UNSUPPORTED",
+            f"{engine} 暂不支持安全的内存凭据传递，请使用访客模式。",
+        )
 
 
 class Vault:
     def __init__(self):
-        self.root = private_dir()
-        self.path = self.root / "session.dpapi"
+        self.keychain = None
+        if sys.platform == "darwin":
+            from .keychain import Keychain
+
+            self.keychain = Keychain()
+        elif sys.platform == "win32":
+            self.root = private_dir()
+            self.path = self.root / "session.dpapi"
+        else:
+            raise Failure("VAULT", f"Unsupported credential platform: {sys.platform}")
 
     def session(self):
+        if self.keychain is not None:
+            return self.keychain.session()
+
+        import pywintypes
+        import win32crypt
+
+        from kilidown.core.template import within
+
         if not self.path.exists():
             return {"generation": "guest", "cookies": {}}
         try:
@@ -102,14 +132,22 @@ class Vault:
             require(self.session()["generation"] == expected, "CONFLICT", "Login state changed")
             auth = {**auth, "generation": uuid.uuid4().hex}
             raw = json.dumps(auth).encode()
-            enc = win32crypt.CryptProtectData(raw, "Kilidown", None, None, None, 1)
-            require(win32crypt.CryptUnprotectData(enc, None, None, None, 1)[1] == raw, "VAULT")
-            tmp = self.root / (uuid.uuid4().hex + ".dpapi")
-            with tmp.open("xb") as f:
-                f.write(enc)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            if self.keychain is not None:
+                self.keychain.save(raw)
+            else:
+                self._save_windows(raw)
+
+    def _save_windows(self, raw):
+        import win32crypt
+
+        enc = win32crypt.CryptProtectData(raw, "Kilidown", None, None, None, 1)
+        require(win32crypt.CryptUnprotectData(enc, None, None, None, 1)[1] == raw, "VAULT")
+        tmp = self.root / (uuid.uuid4().hex + ".dpapi")
+        with tmp.open("xb") as f:
+            f.write(enc)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
 
     def logout(self):
         self.save({"cookies": {}}, self.session()["generation"])
@@ -126,38 +164,19 @@ class Vault:
 
     def sweep(self):
         """Only called under the sole worker lock, never during a concurrent login."""
+        if self.keychain is not None:
+            return
+        from kilidown.core.template import within
+
         for p in self.root.glob("engine-*"):
             if re.fullmatch(r"engine-[a-f0-9]{32}\.(toml|txt)", p.name):
                 within(self.root, p).unlink(missing_ok=True)
 
     @contextmanager
     def credentials(self, engine, cookies):
-        yutto = engine == "yutto"
-        path = self.root / ("engine-" + uuid.uuid4().hex + (".toml" if yutto else ".txt"))
-        fields = {k: v for k, v in cookies.items() if k in COOKIE_NAMES and v}
-        require(
-            all(isinstance(v, str) and not re.search(r"[\x00-\x1f;]", v) for v in fields.values()),
-            "VAULT",
-        )
-        if yutto:
-            content = (
-                "[profiles.default]\n"
-                + "\n".join(
-                    k + " = " + json.dumps(v) for k, v in fields.items() if k in ("SESSDATA", "bili_jct")
-                )
-                if fields.get("SESSDATA")
-                else ""
-            )
-        else:
-            content = "# Netscape HTTP Cookie File\n" + "".join(
-                f".bilibili.com\tTRUE\t/\tTRUE\t0\t{k}\t{v}\n" for k, v in fields.items()
-            )
-        try:
-            with path.open("x", encoding="utf-8", newline="\n") as f:
-                f.write(content)
-            yield path
-        finally:
-            path.unlink(missing_ok=True)
+        require(engine in ("yutto", "yt_dlp"), "ENGINE_MISSING")
+        require(isinstance(cookies, dict), "VAULT")
+        yield EngineAccess(engine, bool(cookies))
 
 
 def identity(nav):

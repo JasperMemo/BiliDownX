@@ -1,9 +1,8 @@
 import json
+import sys
 import time
-import tomllib
 
 import pytest
-import win32security as sec
 
 from kilidown.adapters.auth import Vault, login, redact
 from kilidown.core.template import home, render, root_for, units, within
@@ -11,8 +10,11 @@ from kilidown.domain import Failure
 from kilidown.schemas import Request
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DPAPI and DACL")
 def test_dpapi_and_dacl(vault):
-    marker = "test-only-credential-231"
+    import win32security as sec
+
+    marker = "SYNTH_SESSDATA_SECURITY"
     creds = {"SESSDATA": marker, "bili_jct": "abc", "refresh_token": "hidden"}
     vault.save({"cookies": creds, "refresh_token": "hidden"}, "guest")
     generation = vault.session()["generation"]
@@ -22,19 +24,14 @@ def test_dpapi_and_dacl(vault):
     assert sd.GetSecurityDescriptorControl()[0] & sec.SE_DACL_PROTECTED
     assert sd.GetSecurityDescriptorDacl().GetAceCount() == 1
     for engine in ("yutto", "yt_dlp"):
-        with vault.credentials(engine, creds) as f:
-            doc = f.read_text("utf-8")
-            assert marker in doc and "hidden" not in doc
-            if engine == "yutto":
-                assert tomllib.loads(doc)["profiles"]["default"]["SESSDATA"] == marker
-            else:
-                assert doc.startswith("# Netscape") and "\tSESSDATA\t" in doc
-            acl = sec.GetFileSecurity(str(f), sec.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
-            assert (
-                acl.GetAceCount() == 1
-                and acl.GetAce(0)[2] == sd.GetSecurityDescriptorDacl().GetAce(0)[2]
-            )
-        assert not f.exists()
+        with vault.credentials(engine, creds) as access:
+            assert marker not in repr(access) and "hidden" not in repr(access)
+            with pytest.raises(Failure) as err:
+                access.require_guest(engine)
+            assert err.value.code == "LOGIN_MEMORY_HANDOFF_UNSUPPORTED"
+            assert not list(vault.root.glob("engine-*"))
+    acl = sec.GetFileSecurity(str(vault.path), sec.DACL_SECURITY_INFORMATION).GetSecurityDescriptorDacl()
+    assert acl.GetAceCount() == 1 and acl.GetAce(0)[2] == sd.GetSecurityDescriptorDacl().GetAce(0)[2]
     assert marker not in redact("error: Cookie: SESSDATA=" + marker)
     vault.logout()
     assert not vault.status()["authenticated"]
@@ -43,12 +40,14 @@ def test_dpapi_and_dacl(vault):
         vault.save({"cookies": creds}, generation)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem")
 def test_unprotected_private_dir_is_rejected():
     (home() / "private").mkdir()
     with pytest.raises(Failure):
         Vault()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem")
 def test_sweep_only_owned(vault):
     p = vault.root / ("engine-" + "1" * 32 + ".txt")
     p.write_text("test")
@@ -87,6 +86,25 @@ def test_qr_login_only_synthetic(vault, monkeypatch):
     assert vault.session()["cookies"]["SESSDATA"] == "private%2Ftoken"
 
 
+def test_logout_invalidates_pending_job_without_db_secrets(client, vault):
+    from contextlib import closing
+
+    from kilidown.core.worker import Worker
+
+    marker = "SYNTH_SESSDATA_JOB"
+    vault.save({"cookies": {"SESSDATA": marker}}, "guest")
+    with closing(client.store.connect()):
+        job = client.request(Request(inputs=["AV1"]))
+        vault.logout()
+        assert Worker(client.store, vault).run(0)
+        status = client.status(job["job_id"])
+        assert status["errors"][0]["code"] == "ERR_AUTH_EXPIRED"
+        assert marker not in json.dumps(status)
+        db = client.store.path
+        for path in (db, db.with_name(db.name + "-wal")):
+            assert marker.encode() not in path.read_bytes()
+
+
 def test_template_limits(client, media, tmp_path):
     root = root_for()
     for t in [
@@ -117,6 +135,7 @@ def test_template_limits(client, media, tmp_path):
     assert client.request(req, True)["status"] == "dry_run" and not client.store.recent()
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows filesystem")
 def test_windows_junction(tmp_path):
     root = root_for()
     root.mkdir()

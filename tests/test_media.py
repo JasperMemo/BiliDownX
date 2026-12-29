@@ -64,10 +64,11 @@ def test_strict_4k(sample):
 @pytest.mark.parametrize("engine", list(ENGINES))
 def test_real_engine_option_parsers(vault, store, media, tmp_path, monkeypatch, engine):
     adapter = ENGINES[engine](vault, store)
-    with vault.credentials(engine, {"SESSDATA": "synthetic-marker"}) as path:
-        argv = adapter.argv(media, tmp_path, "archive_4k", path)
-        assert all("synthetic-marker" not in x for x in argv)
-        assert media.url in argv and str(path) in argv
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    with vault.credentials(engine, {}) as access:
+        argv = adapter.argv(media, tmp_path, "archive_4k", access)
+        assert not {"--auth-file", "--cookies", "--auth", "--sessdata"} & set(argv)
+        assert media.url in argv
         if engine == "yutto":
             from yutto.cli.cli import cli
             from yutto.cli.request_adapter import download_request_from_namespace
@@ -76,7 +77,10 @@ def test_real_engine_option_parsers(vault, store, media, tmp_path, monkeypatch, 
             monkeypatch.setattr(sys, "argv", argv)
             ns = cli().parse_args(argv[1:])
             initial_validation(ns)
-            assert hydrate_auth(ns)["SESSDATA"] == "synthetic-marker"
+            from kilidown.adapters.downloaders.yutto_cli import guest_auth
+
+            assert hydrate_auth(ns) is None
+            assert guest_auth(ns) is None
             req = download_request_from_namespace(ns)
             assert (
                 req.access.vip_strict and req.stream.video_quality == 120 and req.output.format == "mkv"
@@ -88,7 +92,7 @@ def test_real_engine_option_parsers(vault, store, media, tmp_path, monkeypatch, 
             opts = parse_options(argv[1:]).ydl_opts
             assert opts["proxy"] == "" and "quality=120" in opts["format"]
             with YoutubeDL(opts) as dl:
-                assert any(cookie.value == "synthetic-marker" for cookie in dl.cookiejar)
+                assert not list(dl.cookiejar) and not opts.get("cookiefile")
                 selector = dl.build_format_selector(opts["format"])
                 tracks = [
                     {
@@ -112,7 +116,21 @@ def test_real_engine_option_parsers(vault, store, media, tmp_path, monkeypatch, 
                         {"formats": tracks, "has_merged_format": False, "incomplete_formats": False}
                     )
                 )
-    assert not path.exists()
+    assert not list(tmp_path.rglob("engine-*"))
+
+
+@pytest.mark.parametrize("engine", list(ENGINES))
+def test_guest_launch_without_cookie_files(vault, store, media, tmp_path, monkeypatch, engine):
+    def transfer(args, work, tick, store):
+        assert not {"--cookies", "--cookies-from-browser", "--auth-file", "--auth", "--sessdata"} & set(
+            args
+        )
+        assert not list(work.rglob("engine-*"))
+        (work / "media.mp4").write_bytes(b"guest")
+
+    monkeypatch.setattr("kilidown.adapters.downloaders.run_tree", transfer)
+    output = ENGINES[engine](vault, store).execute(media, tmp_path, "archive_1080p", {}, None)
+    assert output.read_bytes() == b"guest"
 
 
 def test_checkpoint_isolation(media, tmp_path):
@@ -235,7 +253,7 @@ def test_never_overwrite_unknown(media):
 @pytest.mark.parametrize("engine", list(ENGINES))
 def test_worker_4k_all_assets_and_delta(client, media, monkeypatch, sample, engine):
     vault = client.vault
-    vault.save({"cookies": {"SESSDATA": "synthetic-token"}}, "guest")
+    vault.save({"cookies": {"SESSDATA": "SYNTH_SESSDATA_MEDIA"}}, "guest")
     calls = []
 
     class Fake:
@@ -262,12 +280,12 @@ def test_worker_4k_all_assets_and_delta(client, media, monkeypatch, sample, engi
 
     monkeypatch.setattr(Worker, "session", lambda self, auth: Fake())
 
-    def transfer(args, work, tick, store):
-        assert "synthetic-token" not in repr(args)
-        calls.append(args)
-        shutil.copyfile(sample / "4k.mkv", work / "media.mkv")
+    def transfer(self, media, work, preset, cookies, tick):
+        assert cookies == {"SESSDATA": "SYNTH_SESSDATA_MEDIA"}
+        calls.append(preset)
+        return shutil.copyfile(sample / "4k.mkv", work / "media.mkv")
 
-    monkeypatch.setattr("kilidown.adapters.downloaders.run_tree", transfer)
+    monkeypatch.setattr(ENGINES[engine], "execute", transfer)
 
     def send(danmaku=False, preset="archive_4k"):
         j = client.request(
@@ -293,4 +311,4 @@ def test_worker_4k_all_assets_and_delta(client, media, monkeypatch, sample, engi
     assert len(calls) == 1
     with pytest.raises(Failure):
         client.transcript(media.bvid)
-    assert b"synthetic-token" not in client.store.path.read_bytes()
+    assert b"SYNTH_SESSDATA_MEDIA" not in client.store.path.read_bytes()
