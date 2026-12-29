@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import math
 import re
 import secrets
 import sqlite3
@@ -11,10 +10,10 @@ import time
 from functools import cache
 from importlib.metadata import version
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 import segno
-from pydantic import AliasChoices, Field, StrictBool, ValidationError
+from pydantic import AliasChoices, Field, StrictBool, TypeAdapter, ValidationError
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
@@ -28,7 +27,16 @@ from kilidown.adapters.downloaders import binary
 from kilidown.core.client import Client, vault_description
 from kilidown.core.spawner import FileLock
 from kilidown.domain import TERMINAL, Failure, State, require
-from kilidown.schemas import DTO, Builtin, Overrides, Preset, Request, RequestKey
+from kilidown.schemas import (
+    DTO,
+    Builtin,
+    Engine,
+    Overrides,
+    Preset,
+    Request,
+    RequestKey,
+    TrackConstraints,
+)
 
 HOST = "127.0.0.1"
 
@@ -45,6 +53,85 @@ class Retry(DTO):
 class Inspect(DTO):
     input: str
     include_formats: bool = True
+
+
+Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class Single(DTO):
+    input: str = Field(min_length=1, max_length=2048)
+
+
+class Uploader(DTO):
+    mid: int = Field(gt=0, lt=10**18)
+    page: int | None = Field(None, ge=1, le=100)
+    view_id: str | None = Field(None, pattern=r"^[0-9a-f]{32}$")
+    keyword: str = Field("", max_length=2048)
+    since: str | None = None
+    until: str | None = None
+
+
+class Revision(DTO):
+    revision: int = Field(ge=0)
+
+
+class BasketSubmit(Revision):
+    plan_digest: Digest
+    idempotency_key: RequestKey
+
+
+class Candidates(DTO):
+    asset_id: RequestKey
+    candidates: list[str] = Field(min_length=1, max_length=100)
+
+
+class Rebind(DTO):
+    asset_id: RequestKey
+    relative_path: str = Field(min_length=1, max_length=2048)
+
+
+class Attachment(DTO):
+    kind: Literal["cover", "subtitle", "danmaku"]
+    format: Literal["jpg", "webp", "srt", "xml", "ass"]
+    lang: str = Field("", pattern=r"^[a-zA-Z0-9_-]{0,24}$")
+
+
+class Repair(DTO):
+    archive_id: RequestKey
+    expected: list[Attachment] | None = Field(None, min_length=1, max_length=100)
+    plan_digest: Digest | None = None
+    idempotency_key: RequestKey | None = None
+
+
+class Tracks(DTO):
+    bvid: str = Field(pattern=r"^BV1[0-9A-Za-z]{9}$")
+    cid: int = Field(gt=0)
+    constraints: TrackConstraints
+    engine: Engine = "yt_dlp"
+
+
+@cache
+def _basket_edit():
+    from kilidown.core.basket import BasketItem, Policy, SourceRef
+    from kilidown.core.batch import MAX_ITEMS
+
+    class Add(Revision):
+        action: Literal["add"]
+        items: list[BasketItem] = Field(min_length=1, max_length=MAX_ITEMS)
+
+    class Remove(Revision):
+        action: Literal["remove_source"]
+        source: SourceRef
+        item: BasketItem | None = None
+
+    class Defaults(Revision):
+        action: Literal["apply_defaults"]
+        defaults: Policy
+
+    class Undo(Revision):
+        action: Literal["undo"]
+
+    return Add | Remove | Defaults | Undo
 
 
 class Verification(DTO):
@@ -140,8 +227,23 @@ class Login:
             return self.client.vault.status()
 
 
+def _public_metadata(value):
+    if isinstance(value, dict):
+        return {key: _public_metadata(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_public_metadata(item) for item in value]
+    if isinstance(value, str) and re.search(
+        r"(?i)//|bearer\s+|(?:cookie|token|authorization|access_key|dedeuserid(?:__ckmd5)?|"
+        r"password|sid|sessdata|bili_jct|buvid\d|qrcode_key|w_rid)\s*[:=]",
+        value,
+    ):
+        return "[redacted]"
+    return value
+
+
 def error(exc, status):
     info = exc.data()
+    info["message"] = _public_metadata(info["message"])
     if status == 429:
         info["next_retry"] = time.time() + exc.retry_after_sec
     return JSONResponse({"ok": False, "error": info}, status_code=status)
@@ -182,16 +284,19 @@ async def guard(request, call_next):
     return response
 
 
-def api(path, operation, model=None, *, query=False, method=None):
+def api(path, operation, model=None, *, query=False, method=None, strict=False):
     """Validate JSON before running blocking SDK operations off the event loop."""
 
     from kilidown.core.batch import MAX_FILE
 
     Batch, _ = _request_models()
+    validator = TypeAdapter(model) if model and strict else None
 
     async def endpoint(request):
         args = []
         if model:
+            if strict:
+                require(not request.query_params)
             raw = bytearray()
             # A 2 MiB text manifest can expand to six bytes per character in JSON.
             maximum = 6 * MAX_FILE + 1024 if model is Batch else MAX_FILE
@@ -199,7 +304,10 @@ def api(path, operation, model=None, *, query=False, method=None):
                 if len(raw) + len(chunk) > maximum:
                     raise HTTPException(413)
                 raw.extend(chunk)
-            body = model.model_validate_json(raw or b"{}")
+            if validator:
+                body = validator.validate_json(raw, strict=True)
+            else:
+                body = model.model_validate_json(raw or b"{}")
             if model is Batch and body.content is None and len(raw) > MAX_FILE:
                 raise HTTPException(413)
             args.append(body)
@@ -417,16 +525,31 @@ def create_app(client=None, root=None):
             require(job["status"] in TERMINAL and any(affected.values()), "CONFLICT")
             if body.expected:
                 require(body.expected.model_dump() == affected, "CONFLICT")
-            risk = client.store.risk()
-            now = time.time()
-            wait = max(min(risk["cooldown_until"] - now, 900), min(risk["probe_until"] - now, 45))
-            if wait > 0:
-                raise Failure(risk["code"] or "COOLDOWN", "风控冷却中，请稍后手动重试", math.ceil(wait))
+            client.check_cooldown()
             return client.control(job_id, "retry_failed") | {"affected": affected}
 
     def control(body, job_id, action):
         require(action in ("pause", "resume", "cancel"), "NOT_FOUND")
         return client.control(job_id, action)
+
+    def explore(body):
+        return _public_metadata(client.explore(**body.model_dump()))
+
+    def preview(body):
+        plan = client.preview_basket(body.revision)
+        return _public_metadata(
+            {
+                "revision": plan.basket_revision,
+                "plan_digest": plan.plan_digest,
+                "counts": plan.counts,
+                "unresolved": [item.model_dump(mode="json") for item in plan.unresolved],
+                "targets": [
+                    target.model_dump(mode="json", exclude={"options_json", "assets_json"})
+                    | {"asset_plan": target.asset_plan}
+                    for target in plan.targets
+                ],
+            }
+        )
 
     routes = [
         Route("/", static),
@@ -443,6 +566,29 @@ def create_app(client=None, root=None):
             lambda body: client.inspect(body.input, body.include_formats, include_pages=True),
             Inspect,
         ),
+        api("explore", explore, Single | Uploader, strict=True),
+        api("basket", lambda: client.basket().model_dump(mode="json")),
+        api(
+            "basket/edit",
+            lambda body: client.edit_basket(**dict(body)).model_dump(mode="json"),
+            _basket_edit(),
+            strict=True,
+        ),
+        api("basket/preview", preview, Revision, strict=True),
+        api(
+            "basket/submit",
+            lambda body: client.submit_basket(**body.model_dump()),
+            BasketSubmit,
+            strict=True,
+        ),
+        api(
+            "library/locate",
+            lambda body: client.locate(**body.model_dump()),
+            Candidates | Rebind,
+            strict=True,
+        ),
+        api("library/repair", lambda body: client.repair(**body.model_dump()), Repair, strict=True),
+        api("tracks/plan", lambda body: client.plan_tracks(**body.model_dump()), Tracks, strict=True),
         api("jobs", jobs, query=True),
         api("jobs", submit, Job),
         api("jobs/{job_id}", job, query=True),

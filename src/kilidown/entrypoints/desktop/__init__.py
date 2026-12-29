@@ -12,11 +12,12 @@ _ID = r"[A-Za-z0-9_-]{1,128}"
 _ROUTES = {
     "GET": re.compile(
         rf"/api/(?:health|bootstrap|auth/status|jobs(?:/{_ID}(?:/events)?)?"
-        rf"|(?:library|presets)(?:/{_ID})?|settings)"
+        rf"|(?:library|presets)(?:/{_ID})?|basket|settings)"
     ),
     "POST": re.compile(
         r"/api/(?:auth/(?:qr/(?:start|poll)|logout)|inspect|batch/(?:validate|submit)"
-        rf"|jobs(?:/{_ID}/(?:pause|resume|cancel|retry_failed))?|presets|library/verify|settings)"
+        r"|explore|basket/(?:edit|preview|submit)|tracks/plan|library/(?:verify|locate|repair)"
+        rf"|jobs(?:/{_ID}/(?:pause|resume|cancel|retry_failed))?|presets|settings)"
     ),
     "PUT": re.compile(rf"/api/presets/{_ID}"),
 }

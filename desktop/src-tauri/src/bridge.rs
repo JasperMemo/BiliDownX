@@ -62,13 +62,15 @@ fn route(method: &str, path: &str) -> Result<Method> {
         ("GET", ["", "jobs", id]) if identifier(id) => &["limit", "cursor", "detail"],
         ("GET", ["", "library"]) => &["query", "uploader", "bvid", "asset_kind", "archive_id",
             "root_id", "limit", "cursor", "offset"],
-        ("GET", ["", "bootstrap" | "health" | "presets" | "settings"])
+        ("GET", ["", "bootstrap" | "health" | "presets" | "settings" | "basket"])
         | ("GET", ["", "auth", "status"])
-        | ("POST", ["", "jobs" | "inspect" | "presets"])
+        | ("POST", ["", "jobs" | "inspect" | "presets" | "explore"])
+        | ("POST", ["", "basket", "edit" | "preview" | "submit"])
+        | ("POST", ["", "tracks", "plan"])
         | ("POST", ["", "auth", "qr", "start" | "poll"])
         | ("POST", ["", "auth", "logout"])
         | ("POST", ["", "batch", "validate" | "submit"])
-        | ("POST", ["", "library", "verify"]) => &[],
+        | ("POST", ["", "library", "verify" | "locate" | "repair"]) => &[],
         ("GET", ["", "library", id])
         | ("GET" | "PUT", ["", "presets", id])
         | ("POST", ["", "jobs", id, "pause" | "resume" | "cancel" | "retry_failed"])

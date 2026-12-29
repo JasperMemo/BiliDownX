@@ -1,20 +1,23 @@
 """The same application operations back both CLI and MCP."""
 
 import json
+import math
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
 from kilidown.adapters.auth import Vault, identity
 from kilidown.core.asset_state import Verification, plan_assets
 from kilidown.core.spawner import ensure_worker, managed
-from kilidown.domain import TERMINAL, Failure, normalize, require
+from kilidown.domain import TERMINAL, Failure, digest, normalize, require
 from kilidown.ports.processes import launch_options, windows
 from kilidown.schemas import Request
 
@@ -174,6 +177,10 @@ class Client:
         self.lock = threading.Lock()
         self._remote = None
         self._generation = None
+        self._views = {}
+        self._view_lock = threading.Lock()
+        self._tracks = {}
+        self._locations = {}
 
     def remote(self):
         from kilidown.adapters.bilibili import Bili
@@ -214,6 +221,7 @@ class Client:
         from kilidown.core.presets import snapshot
         from kilidown.core.template import render
 
+        generation = self.vault.session()["generation"] if include_pages and include_formats else None
         client = self.remote()
         if include_pages:
             info, page = client.video_info(normalize(value))
@@ -257,6 +265,11 @@ class Client:
                 formats, available_codecs=sorted({t["codecs"] for t in tracks if t.get("codecs")})
             )
             if include_pages:
+                from kilidown.core.track_options import track_options
+
+                options = track_options(tracks, m.duration_sec)
+                with self.lock:
+                    self._remember(self._tracks, (m.bvid, m.cid), (generation, options))
                 # Only expose descriptive fields from the existing response, never stream URLs.
                 fields = (
                     "type",
@@ -326,6 +339,166 @@ class Client:
             return result
         job = self.store.submit(spec, key, self.vault.session()["generation"])
         return self.receipt(job)
+
+    @staticmethod
+    def _remember(cache, key, value):
+        cache.pop(key, None)
+        cache[key] = value
+        if len(cache) > 32:
+            del cache[next(iter(cache))]
+
+    def check_cooldown(self):
+        risk = self.store.risk()
+        now = time.time()
+        wait = max(min(risk["cooldown_until"] - now, 900), min(risk["probe_until"] - now, 45))
+        if wait > 0:
+            raise Failure(risk["code"] or "COOLDOWN", "风控冷却中，请稍后手动重试", math.ceil(wait))
+
+    def explore(self, *, input=None, mid=None, page=None, view_id=None, **filters):
+        from kilidown.core.explore import explore_single
+        from kilidown.core.explore_pages import UpPages, filter_items
+
+        if input is not None:
+            ref = normalize(input)
+            self.check_cooldown()
+            return explore_single(self.remote(), ref)
+
+        filter_items([], **filters)
+        with self._view_lock:
+            generation = self.vault.session()["generation"]
+            if view_id is None:
+                require(page in (None, 1))
+                page = 1
+                view_id = secrets.token_hex(16)
+                pages = UpPages(self.remote(), mid)
+                loaded = []
+            else:
+                view = self._views.get(view_id)
+                require(view and view[0] == generation and view[1] == mid, "CONFLICT")
+                _, _, pages, loaded, result = view
+            if page is not None:
+                self.check_cooldown()
+                result = pages.read(page)
+                loaded.extend(result["items"])
+                self._remember(self._views, view_id, (generation, mid, pages, loaded, result))
+            items = filter_items(loaded, **filters)
+            return result | {
+                "view_id": view_id,
+                "items": items,
+                "state": "ready" if items else "empty",
+            }
+
+    def basket(self, revision=None):
+        from kilidown.adapters.storage.basket import BasketStore
+
+        draft = BasketStore().load()
+        require(revision is None or draft.revision == revision, "CONFLICT")
+        return draft
+
+    def edit_basket(self, action, revision, **changes):
+        from kilidown.adapters.storage.basket import BasketStore
+        from kilidown.core.basket import RevisionConflict
+
+        draft = self.basket(revision)
+        if action == "add":
+            updated = draft.add(*changes["items"], revision=revision)
+        elif action == "remove_source":
+            updated = draft.remove_source(revision=revision, **changes)
+        elif action == "apply_defaults":
+            updated = draft.apply_defaults(changes["defaults"], revision=revision)
+        else:
+            require(action == "undo")
+            updated = draft.undo(revision=revision)
+        policies = [updated.defaults, *(item.overrides for item in updated.selections)]
+        for policy in policies:
+            if policy.naming_template:
+                path = Path(policy.naming_template)
+                require(not path.anchor and ".." not in path.parts, "PATH_INVALID")
+        try:
+            return BasketStore().save(updated, expected_revision=revision)
+        except RevisionConflict as exc:
+            raise Failure("CONFLICT") from exc
+
+    def preview_basket(self, revision):
+        from kilidown.core.basket_preview import preview_basket
+
+        draft = self.basket(revision)
+        self.check_cooldown()
+        return preview_basket(self, draft)
+
+    def submit_basket(self, revision, plan_digest, idempotency_key):
+        from kilidown.core.basket_submit import submit_basket
+
+        self.basket(revision)
+        keys = {"plan_digest": plan_digest, "idempotency_key": idempotency_key}
+        # Reconcile a frozen submission before doing any network work, even after restart.
+        try:
+            return submit_basket(self, **keys)
+        except Failure as exc:
+            if exc.code != "NOT_FOUND":
+                raise
+        preview = self.preview_basket(revision)
+        return submit_basket(self, preview, **keys)
+
+    def locate(self, asset_id, *, candidates=None, relative_path=None):
+        from kilidown.adapters.storage.relocate import confirm
+        from kilidown.core.relocate import locate
+
+        if candidates is not None:
+            location = locate(self.store, asset_id, candidates)
+            with self.lock:
+                self._remember(self._locations, asset_id, location)
+            return location.public()
+        with self.lock:
+            location = self._locations.get(asset_id)
+        require(location, "CONFLICT")
+        return confirm(self.store, [(location, relative_path)])
+
+    def repair(self, archive_id, *, plan_digest=None, expected=None, idempotency_key=None):
+        from kilidown.core.repair import repair_plan
+
+        spec = repair_plan(self.store, archive_id, expected)
+        if plan_digest is None:
+            return {k: spec[k] for k in ("archive_id", "plan_digest", "primary_verified", "items")}
+        require(spec["plan_digest"] == plan_digest and spec["primary_verified"], "CONFLICT")
+        require(all(i["reason"] != "REVIEW_EXISTING" for i in spec["items"]), "CONFLICT")
+        require(any(i["can_repair"] for i in spec["items"]), "CONFLICT")
+        if any(i["action"] == "fetch_remote" for i in spec["items"]):
+            self.check_cooldown()
+        job = self.store.submit(spec, idempotency_key, self.vault.session()["generation"])
+        return self.receipt(job) | {"archive_id": archive_id, "plan_digest": plan_digest}
+
+    def plan_tracks(self, bvid, cid, constraints, engine):
+        from kilidown.core.track_selection import TrackSelectionBlocked, plan_tracks
+        from kilidown.schemas import TrackSelectionSnapshot
+
+        media_key = (bvid, cid)
+        with self.lock:
+            cached = self._tracks.get(media_key)
+        require(cached and cached[0] == self.vault.session()["generation"], "CONFLICT")
+        generation, options = cached
+        snapshot = TrackSelectionSnapshot(
+            schema_version=1, bvid=bvid, cid=cid, account_key=digest(generation), **constraints
+        )
+        try:
+            plan = plan_tracks(
+                snapshot,
+                options,
+                engine=engine,
+                version=version(engine),
+                media_key=media_key,
+                account_key=snapshot.account_key,
+            )
+        except TrackSelectionBlocked as exc:
+            raise Failure("CONFLICT", str(exc)) from exc
+        return {
+            "engine": plan.engine,
+            "version": plan.version,
+            "options": [asdict(option) for option in options],
+            "video": asdict(plan.video),
+            "audio": asdict(plan.audio) if plan.audio else None,
+            "snapshot": plan.snapshot.model_dump(mode="json"),
+        }
 
     def receipt(self, job):
         state = "idle"
