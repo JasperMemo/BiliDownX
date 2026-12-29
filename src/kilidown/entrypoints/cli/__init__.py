@@ -1,0 +1,323 @@
+"""Local script interface. Machine modes never emit human diagnostics on stdout."""
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+
+from pydantic import ValidationError
+
+from kilidown.adapters.auth import login, secure_logs
+from kilidown.core.client import Client, doctor, presets
+from kilidown.domain import EXIT, TERMINAL, Failure, require
+from kilidown.schemas import DEFAULT_TEMPLATE, PRESETS, Assets, Request, Result
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Failure("INVALID_INPUT", "Invalid arguments. See --help.")
+
+
+def parse(args):
+    p = Parser(
+        prog="kilidown",
+        description="Local Bilibili archiver. Append --json for machine output, or --jsonl for a watch stream.",
+    )
+    top = p.add_subparsers(dest="cmd", required=True)
+    top.add_parser("doctor")
+    for name, subcommands in {
+        "auth": "status login logout",
+        "jobs": "list status watch pause resume cancel retry",
+        "batch": "submit",
+        "library": "list show verify",
+        "presets": "list show render-path",
+        "worker": "run",
+        "mcp": "serve",
+    }.items():
+        group = top.add_parser(name).add_subparsers(dest="op", required=True)
+        for op in subcommands.split():
+            sub = group.add_parser(op)
+            if name == "auth":
+                if op == "login":
+                    sub.add_argument("--qr", required=True, action="store_true")
+                if op == "status":
+                    sub.add_argument("--verify", action="store_true")
+            if name == "batch":
+                sub.add_argument("inputs", nargs="*")
+                sub.add_argument("--stdin", action="store_true")
+                options(sub)
+            if name == "jobs":
+                if op == "status":
+                    sub.add_argument("job_id", nargs="?")
+                    sub.add_argument("--idempotency-key")
+                    sub.add_argument(
+                        "--detail", choices=["summary", "items", "assets"], default="summary"
+                    )
+                elif op != "list":
+                    sub.add_argument("job_id")
+            if name == "library":
+                if op == "show":
+                    sub.add_argument("ref")
+                if op == "verify":
+                    sub.add_argument("ref", nargs="?")
+                if op == "list":
+                    for field in ["query", "uploader", "bvid", "archive-id", "root-id", "asset-kind"]:
+                        sub.add_argument("--" + field)
+                    sub.add_argument("--limit", type=int, default=20)
+                    sub.add_argument("--cursor", type=int, default=0)
+            if name == "presets" and op != "list":
+                sub.add_argument("preset", choices=PRESETS)
+                if op == "render-path":
+                    sub.add_argument("input")
+                    sub.add_argument("--root-id", default="default")
+                    sub.add_argument("--naming-template", default=DEFAULT_TEMPLATE)
+            if name == "worker":
+                sub.add_argument("--idle-exit-sec", type=int, default=30)
+    inspect = top.add_parser("inspect")
+    inspect.add_argument("input")
+    inspect.add_argument("--no-formats", action="store_true")
+    get = top.add_parser("get")
+    get.add_argument("input")
+    options(get)
+    return p.parse_args(args)
+
+
+def options(p):
+    p.add_argument("--preset", choices=PRESETS, default="archive_1080p")
+    p.add_argument("--engine", choices=["yutto", "yt_dlp", "yt-dlp"], default="yutto")
+    p.add_argument("--root-id", default="default")
+    p.add_argument("--naming-template", default=DEFAULT_TEMPLATE)
+    p.add_argument("--idempotency-key")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--danmaku", action="store_true")
+    for kind in ("subtitles", "cover", "nfo", "metadata-json"):
+        p.add_argument("--no-" + kind, action="store_true")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true")
+    mode.add_argument("--wait", type=int, default=0, metavar="SECONDS")
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":")), flush=True)
+
+
+def watch(client, job_id, deadline, stream, announce=False):
+    from kilidown.core.spawner import FileLock
+
+    last = None
+    started = time.monotonic()
+    if announce and not stream and "--json" not in sys.argv:
+        print("job_id=" + job_id, file=sys.stderr, flush=True)
+    while True:
+        j = client.status(job_id, detail="assets")
+        if j["status"] in TERMINAL or j["status"] == "paused":
+            return j
+        if time.monotonic() - started > 3:
+            check = FileLock("worker.lock")
+            if check.acquire():
+                check.release()
+                latest = client.status(job_id, detail="assets")
+                if latest["status"] in TERMINAL:
+                    return latest
+                return {**latest, "worker_state": "needs_resume"}
+        if stream and j != last:
+            emit(
+                {
+                    "schema_version": "1.0",
+                    "event": "job.snapshot",
+                    "data": Result.from_payload(j).model_dump(mode="json", exclude_unset=True),
+                }
+            )
+            last = j
+        if deadline is not None and time.monotonic() >= deadline:
+            return {**j, "wait_expired": True}
+        time.sleep(0.5)
+
+
+def dispatch(a, stream, start):
+    cmd = a.cmd
+    op = getattr(a, "op", None)
+    if cmd == "doctor":
+        return doctor()
+    if cmd == "mcp":
+        from kilidown.entrypoints.mcp import serve
+
+        serve()
+        return None
+    if cmd == "worker":
+        from kilidown.core.worker import Worker
+
+        require(0 <= a.idle_exit_sec <= 3600)
+        return {"started": Worker().run(a.idle_exit_sec)}
+    if cmd == "presets" and op != "render-path":
+        return (
+            presets()
+            if op == "list"
+            else next(p for p in presets()["presets"] if p["preset_id"] == a.preset)
+        )
+    client = Client()
+    if cmd == "presets":
+        from kilidown.core.template import render, root_for
+
+        m = client.remote().resolve(a.input)
+        return {"path": str(render(root_for(a.root_id), a.naming_template, m, a.preset))}
+    if cmd == "auth":
+        if op == "status":
+            return client.auth_status(a.verify)
+        if op == "logout":
+            client.vault.logout()
+            return client.vault.status()
+        from kilidown.adapters.bilibili import Bili
+
+        return login(client.vault, Bili(client.store))
+    if cmd == "inspect":
+        return client.inspect(a.input, not a.no_formats)
+    if cmd in ("get", "batch"):
+        require(0 <= a.wait <= 120)
+        values = [a.input] if cmd == "get" else a.inputs
+        if cmd == "batch" and a.stdin:
+            require(not values)
+            for line in sys.stdin:
+                if line.strip() and not line.strip().startswith("#"):
+                    values.append(line.strip())
+                    require(len(values) <= 10)
+        request = Request(
+            inputs=values,
+            preset=a.preset,
+            engine=a.engine.replace("-", "_"),
+            root_id=a.root_id,
+            naming_template=a.naming_template,
+            idempotency_key=a.idempotency_key,
+            assets=Assets(
+                cover=not a.no_cover,
+                subtitles=not a.no_subtitles,
+                nfo=not a.no_nfo,
+                metadata_json=not a.no_metadata_json,
+                danmaku=a.danmaku,
+            ),
+        )
+        j = client.request(request, a.dry_run)
+        if a.dry_run or not (a.wait or a.watch or stream) or j["worker_state"] == "needs_resume":
+            return j
+        return watch(client, j["job_id"], start + a.wait if a.wait else None, stream, True)
+    if cmd == "jobs":
+        if op == "list":
+            return client.status(recent=True)
+        if op == "status":
+            return client.status(a.job_id, a.idempotency_key, detail=a.detail)
+        if op == "watch":
+            return watch(client, a.job_id, None, stream)
+        return client.control(a.job_id, "retry_failed" if op == "retry" else op)
+    if cmd == "library":
+        if op == "show":
+            return client.summary(a.ref)
+        if op == "list":
+            return client.library(
+                a.query, a.uploader, a.bvid, a.asset_kind, a.archive_id, a.root_id, a.limit, a.cursor
+            )
+        from kilidown.adapters.postprocess import verified
+
+        assets = (
+            client.summary(a.ref)["assets"]
+            if a.ref
+            else client.store.rows("SELECT * FROM downloaded_assets")
+        )
+        damaged = [r["asset_id"] for r in assets if not verified(r)]
+        return {"checked": len(assets), "invalid_asset_ids": damaged, "valid": not damaged}
+    raise Failure("INVALID_INPUT")
+
+
+def main():
+    secure_logs()
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf8")
+    args = sys.argv[1:]
+    start = time.monotonic()
+    machine = "--json" in args or "--jsonl" in args
+    stream = "--jsonl" in args
+    command = "kilidown"
+    error = None
+    data = None
+    stdio = args[:2] == ["mcp", "serve"]
+    try:
+        require(not (stream and "--json" in args))
+        require(not (stdio and machine))
+        a = parse([v for v in args if v not in ("--json", "--jsonl")])
+        command = " ".join(filter(None, [a.cmd, getattr(a, "op", None)]))
+        require(not stream or command in ("get", "batch submit", "jobs watch"))
+        data = dispatch(a, stream, start)
+        if stdio:
+            return
+        if command in (
+            "inspect",
+            "get",
+            "batch submit",
+            "jobs list",
+            "jobs status",
+            "jobs watch",
+            "jobs pause",
+            "jobs resume",
+            "jobs cancel",
+            "jobs retry",
+            "library list",
+            "auth status",
+            "presets list",
+        ):
+            data = Result.from_payload(data).model_dump(mode="json", exclude_unset=True)
+        if command in ("jobs watch", "get", "batch submit") and data.get("status") in (
+            "partial_failed",
+            "failed",
+            "cancelled",
+        ):
+            if data["status"] == "failed" and data.get("errors"):
+                detail = data["errors"][0]
+                error = Failure(detail["code"], detail["message"], detail["retry_after_sec"])
+            elif data["status"] == "cancelled":
+                error = Failure("CANCELLED")
+            else:
+                error = Failure("PARTIAL_FAILED")
+        if data.get("worker_state") == "needs_resume":
+            error = Failure(
+                "WORKER_START",
+                "Job saved. Run kilidown worker run or jobs resume with the saved job ID.",
+            )
+        if command == "library verify" and not data["valid"]:
+            error = Failure("VERIFY")
+    except Failure as exc:
+        error = exc
+    except ValueError, ValidationError:
+        error = Failure("INVALID_INPUT")
+    except sqlite3.OperationalError:
+        error = Failure("STORAGE_BUSY")
+    except KeyboardInterrupt:
+        error = Failure("CANCELLED", "Observation interrupted")
+    except Exception as exc:  # noqa: BLE001 - redact implementation exceptions at the CLI boundary
+        error = Failure("INTERNAL", type(exc).__name__)
+    code = EXIT.get(error.code, 1) if error else 0
+    if stdio:
+        if error:
+            print(error.code, file=sys.stderr)
+    elif machine:
+        env = {
+            "schema_version": "1.0",
+            "ok": error is None,
+            "command": command,
+            "data": data,
+            "error": error.data() if error else None,
+            "meta": {"duration_ms": round((time.monotonic() - start) * 1000)},
+        }
+        if stream:
+            env["event"] = "job." + str((data or {}).get("status", "error"))
+        emit(env)
+    else:
+        print(
+            json.dumps(
+                data if not error else {"error": error.data(), "data": data},
+                ensure_ascii=False,
+                indent=2,
+            ),
+            file=sys.stderr if error else sys.stdout,
+        )
+    if code:
+        raise SystemExit(code)

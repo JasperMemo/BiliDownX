@@ -1,0 +1,332 @@
+"""The same application operations back both CLI and MCP."""
+
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+import pywintypes
+
+from kilidown.adapters.auth import Vault, identity
+from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
+from kilidown.core.spawner import ensure_worker, managed
+from kilidown.core.template import home, render, root_for, within
+from kilidown.domain import TERMINAL, Failure, Media, normalize, require
+from kilidown.schemas import DEFAULT_TEMPLATE, PRESETS, Request
+
+
+def presets():
+    return {
+        "default_preset_id": "archive_1080p",
+        "presets": [
+            {"preset_id": k, **v, "naming_template": DEFAULT_TEMPLATE} for k, v in PRESETS.items()
+        ],
+    }
+
+
+def doctor():
+    from mcp.server.mcpserver import Context, MCPServer
+
+    from kilidown.adapters.downloaders import binary
+
+    require(safe_sqlite(), "SQLITE_UNSAFE", sqlite3.sqlite_version)
+    store = Store()
+    binaries = {}
+    for name in ("ffmpeg", "ffprobe", "yutto", "yt-dlp"):
+        args = [binary(name), "-version" if name.startswith("ff") else "--version"]
+        if name == "yutto":
+            # Do not pick up a user configuration in a health check.
+            args = [
+                sys.executable,
+                "-I",
+                "-c",
+                "import yutto._core; from importlib.metadata import version; print(version('yutto'))",
+            ]
+        if name == "yt-dlp":
+            args.insert(1, "--ignore-config")
+        try:
+            output = subprocess.run(
+                args,
+                cwd=home(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=15,
+                check=True,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        except OSError, subprocess.SubprocessError:
+            raise Failure("ENGINE_MISSING", name) from None
+        binaries[name] = {
+            "path": binary(name),
+            "version": output.stdout.decode("utf-8", "replace").splitlines()[0],
+        }
+    Vault()
+    root = root_for()
+    return {
+        "python": sys.version.split()[0],
+        "interpreter": sys.executable,
+        "sqlite": sqlite3.sqlite_version,
+        "sqlite_source_id": store.one("SELECT sqlite_source_id() id")["id"],
+        "wal": store.one("PRAGMA journal_mode")["journal_mode"],
+        "mcp": version("mcp"),
+        "sdk": [MCPServer.__name__, Context.__name__],
+        "pydantic": version("pydantic"),
+        "tools": binaries,
+        "root": str(root),
+        "home": str(home()),
+        "disk_free_bytes": shutil.disk_usage(root.anchor).free,
+        "vault": "DPAPI/current user",
+        "network": "direct",
+        "in_host_job": managed(),
+        "time_utc": time.time(),
+    }
+
+
+def asset_view(record):
+    a = dict(record)
+    a["probe"] = json.loads(a["probe"])
+    a["resource_uri"] = f"kilidown://archives/{a['archive_id']}/summary"
+    if a["kind"] == "subtitle":
+        a["resource_uri"] = f"kilidown://assets/{a['asset_id']}/transcript"
+    return a
+
+
+class Client:
+    def __init__(self, store=None, vault=None):
+        self.store = store or Store()
+        self.vault = vault or Vault()
+        self.lock = threading.Lock()
+        self._remote = None
+        self._generation = None
+
+    def remote(self):
+        from kilidown.adapters.bilibili import Bili
+
+        with self.lock:
+            session = self.vault.session()
+            if session["generation"] != self._generation:
+                self._remote = Bili(self.store, session["cookies"])
+                self._generation = session["generation"]
+            return self._remote
+
+    def auth_status(self, verify_remote=False):
+        auth = self.vault.status()
+        if verify_remote:
+            s = identity(self.remote().nav())
+            auth.update(
+                username_masked=s["masked"],
+                vip_status=s["vip_status"],
+                last_verified_at=s["verified"],
+                authenticated=True,
+            )
+        risk = self.store.risk()
+        return {
+            **auth,
+            "rate_limit_state": "circuit_open" if risk["hits"] else "normal",
+            "cooldown_until": risk["cooldown_until"],
+            "engines": {e: version(e) for e in ("yutto", "yt-dlp")},
+            "disk_free_bytes": shutil.disk_usage(root_for().anchor).free,
+            "wbi_ready": bool(
+                self.store.one("SELECT 1 FROM cache WHERE name='wbi' AND expiry>?", (time.time(),))
+            ),
+        }
+
+    def inspect(self, value, include_formats=True):
+        from kilidown.adapters.postprocess import metadata
+
+        client = self.remote()
+        m = client.resolve(normalize(value))
+        result = {
+            **metadata(m),
+            "source_kind": "video",
+            "canonical_url": m.url,
+            "already_archived": bool(
+                self.store.one("SELECT 1 FROM downloaded_assets WHERE bvid=? AND cid=?", (m.bvid, m.cid))
+            ),
+        }
+        if include_formats:
+            formats = client.formats(m)
+            tracks = formats.pop("tracks")
+            result.update(formats, available_codecs=sorted({t["codecs"] for t in tracks if t["codecs"]}))
+            try:
+                result["available_subtitle_langs"] = [s["lan"] for s in client.languages(m)]
+            except Failure as e:
+                if e.retry_after_sec:
+                    raise
+                result["subtitle_error"] = e.data()
+        return result
+
+    def request(self, request: Request, dry_run=False):
+        request.checked()
+        root = root_for(request.root_id)
+        sample = Media("BV1xx411c7mD", 1, 1, "Example", "Uploader", "2026-01-01", 1)
+        render(root, request.naming_template, sample, request.preset)
+        spec = request.model_dump(exclude={"idempotency_key"}) | {
+            "root": str(root),
+            "profile": dict(PRESETS[request.preset]),
+        }
+        if dry_run:
+            return {
+                "status": "dry_run",
+                "inputs": request.inputs,
+                "preset": request.preset,
+                "root_id": request.root_id,
+                "naming_template": request.naming_template,
+                "preview": "Unresolved until inspection",
+            }
+        job = self.store.submit(spec, request.idempotency_key, self.vault.session()["generation"])
+        return self.receipt(job)
+
+    def receipt(self, job):
+        state = "idle"
+        if job["status"] not in TERMINAL | {"paused"}:
+            try:
+                state = ensure_worker()
+            except OSError, Failure, pywintypes.error:
+                state = "needs_resume"
+        return {
+            k: job[k] for k in ("job_id", "status", "idempotency_key", "accepted_inputs", "counts")
+        } | {
+            "job_resource_uri": "kilidown://jobs/" + job["job_id"],
+            "worker_state": state,
+            "background_guarantee": "best_effort" if managed() else "detached",
+            "poll_after_sec": 1,
+            "wait_expired": False,
+        }
+
+    def control(self, job_id, action):
+        job = self.store.control(job_id, action, self.vault.session()["generation"])
+        return self.receipt(job) | {"desired_state": job["desired_state"], "action": action}
+
+    def status(self, job_id=None, idempotency_key=None, recent=False, detail="summary"):
+        require(sum(map(bool, (job_id, idempotency_key, recent))) == 1)
+        if recent:
+            return {"status": "ok", "jobs": self.store.recent()}
+        require(detail in ("summary", "items", "assets"))
+        j = self.store.status(job_id, idempotency_key)
+        j["resolution_complete"] = all(
+            i["media"] or i["status"] in ("failed", "cancelled") for i in j["items"]
+        )
+        j["errors"] = [i["error"] for i in j["items"] if i["error"]]
+        j["warnings"] = [w for i in j["items"] for w in i["warnings"]]
+        j["dedup_hit"] = bool(j["counts"].get("skipped"))
+
+        def fraction(i):
+            if i["status"] in ("completed", "failed", "cancelled", "skipped"):
+                return 1
+            if i["stage"] in ("assets", "verifying", "staging", "validated", "publishing"):
+                return 0.98
+            if i["stage"] == "downloading" and i["estimated_bytes"]:
+                return min(0.97, i["downloaded_bytes"] / i["estimated_bytes"])
+            return 0
+
+        j["progress_percent"] = round(100 * sum(map(fraction, j["items"])) / len(j["items"]), 2)
+        j["downloaded_bytes"] = sum(i["downloaded_bytes"] or 0 for i in j["items"])
+        r = self.store.risk()
+        j["rate_limit_state"] = "circuit_open" if r["hits"] else "normal"
+        j["cooldown_until"] = r["cooldown_until"]
+        if detail == "summary":
+            j.pop("items")
+        else:
+            for item in j["items"]:
+                if detail == "assets":
+                    item["assets"] = [asset_view(a) for a in item.get("assets", []) if authorized(a)]
+                else:
+                    item.pop("assets", None)
+            if detail == "assets" and len(j["items"]) == 1:
+                j["assets"] = j["items"][0]["assets"]
+        return j
+
+    def library(
+        self,
+        query=None,
+        uploader=None,
+        bvid=None,
+        asset_kind=None,
+        archive_id=None,
+        root_id=None,
+        limit=20,
+        offset=0,
+    ):
+        require(1 <= limit <= 100 and offset >= 0)
+        conditions = ["1=1"]
+        params = []
+        for name, value in (
+            ("uploader", uploader),
+            ("bvid", bvid),
+            ("kind", asset_kind),
+            ("archive_id", archive_id),
+            ("root_id", root_id),
+        ):
+            if value:
+                conditions.append(name + "=?")
+                params.append(value)
+        if query:
+            conditions.append("(instr(title,?)>0 OR instr(uploader,?)>0)")
+            params.extend([query, query])
+        selection = " FROM downloaded_assets WHERE " + " AND ".join(conditions)
+        total = self.store.one("SELECT count(DISTINCT archive_id) n" + selection, params)["n"]
+        rows = self.store.rows(
+            "SELECT archive_id,max(created) latest"
+            + selection
+            + " GROUP BY archive_id ORDER BY latest DESC,archive_id LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        )
+        entries = []
+        for r in rows:
+            group = [
+                asset_view(a)
+                for a in self.store.rows(
+                    "SELECT * FROM downloaded_assets WHERE archive_id=? ORDER BY kind",
+                    (r["archive_id"],),
+                )
+                if authorized(a)
+            ]
+            if group:
+                entries.append(
+                    {
+                        k: group[0][k]
+                        for k in ("bvid", "cid", "archive_id", "title", "uploader", "preset", "root_id")
+                    }
+                    | {
+                        "assets": group,
+                        "summary_uri": "kilidown://archives/" + r["archive_id"] + "/summary",
+                        "transcript_uri": next(
+                            (a["resource_uri"] for a in group if a["kind"] == "subtitle"), None
+                        ),
+                    }
+                )
+        return {
+            "total": total,
+            "entries": entries,
+            "next_cursor": offset + limit if offset + limit < total else None,
+        }
+
+    def summary(self, ref):
+        result = self.library(bvid=ref) if ref.startswith("BV") else self.library(archive_id=ref)
+        require(result["entries"], "NOT_FOUND")
+        require(len(result["entries"]) == 1, "CONFLICT", "Use archive_id")
+        return result["entries"][0]
+
+    def transcript(self, ref):
+        from kilidown.adapters.postprocess import transcript
+
+        name = "bvid" if ref.startswith("BV") else "asset_id"
+        candidates = self.store.rows(
+            "SELECT * FROM downloaded_assets WHERE kind='subtitle' AND " + name + "=?", (ref,)
+        )
+        require(candidates, "NOT_FOUND")
+        require(len(candidates) == 1, "CONFLICT", "Use asset_id")
+        return transcript(candidates[0])
+
+
+def authorized(asset):
+    try:
+        return bool(within(root_for(asset["root_id"]), Path(asset["abs_path"])))
+    except OSError, Failure:
+        return False
