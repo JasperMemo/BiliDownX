@@ -84,16 +84,15 @@ jobs:
             node --check "$PWD/$file"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
-      # R0 will replace these read-only probes with the verified tool manifest.
-      - name: Require preinstalled Windows media tools
+      - name: Validate scripts/packaging/tools.lock.json for all native targets
+        run: uv run --locked python src/kilidown/adapters/downloaders/tools.py
+      - name: Require verified Windows media pair before full tests
         if: runner.os == 'Windows'
         run: |
-          foreach ($tool in 'ffmpeg','ffprobe') {
-            $path = "C:/ffmpeg/bin/$tool.exe"
-            if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing $path" }
-            & $path -version
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          $env:KILIDOWN_REQUIRE_BUNDLED = '1'
+          "KILIDOWN_REQUIRE_BUNDLED=1" >> $env:GITHUB_ENV
+          uv run --locked python -c "from kilidown.adapters.downloaders.tools import resolve_tools
+          if set(resolve_tools()) != {'ffmpeg', 'ffprobe'}: raise SystemExit('Incomplete pair')"
       - if: runner.os == 'Windows'
         run: uv run --locked pytest -q -ra
       - if: runner.os == 'macOS'

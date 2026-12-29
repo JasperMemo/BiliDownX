@@ -15,18 +15,18 @@ from pathlib import Path
 
 import win32job
 
+from kilidown.adapters.downloaders.tools import NAMES, resolve_tools
 from kilidown.core.template import local_environment, within
 from kilidown.domain import Capabilities, Failure, digest, require
 from kilidown.schemas import PRESETS
 
 
 def binary(name):
-    if name in ("ffprobe", "ffmpeg"):
-        path = Path("C:/ffmpeg/bin") / (name + ".exe")
-        require(path.is_file(), "FFMPEG_MISSING")
-    else:
-        path = Path(sys.executable).parent / (name + ".exe")
-        require(path.is_file(), "ENGINE_MISSING")
+    if name in NAMES:
+        return str(resolve_tools()[name])
+    require(name in ("yutto", "yt-dlp"), "ENGINE_MISSING")
+    path = Path(sys.executable).parent / (name + ".exe")
+    require(path.is_file(), "ENGINE_MISSING")
     return str(path)
 
 
@@ -62,7 +62,6 @@ def run_tree(argv, work, tick, store):
     env.update(
         PATH=os.pathsep.join(
             [
-                str(Path(binary("ffmpeg")).parent),
                 str(Path(sys.executable).parent),
                 str(Path(os.environ["SYSTEMROOT"]) / "System32"),
             ]

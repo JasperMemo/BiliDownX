@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "edition": "bundled",
+  "targets": {
+    "windows-x64": {
+      "version": "9.1",
+      "status": "pending",
+      "source": null,
+      "license": null,
+      "configuration": null,
+      "files": {
+        "ffmpeg": {
+          "name": "ffmpeg.exe",
+          "size": null,
+          "sha256": null
+        },
+        "ffprobe": {
+          "name": "ffprobe.exe",
+          "size": null,
+          "sha256": null
+        }
+      }
+    },
+    "macos-arm64": {
+      "version": "9.1",
+      "status": "pending",
+      "source": null,
+      "license": null,
+      "configuration": null,
+      "files": {
+        "ffmpeg": {
+          "name": "ffmpeg",
+          "size": null,
+          "sha256": null
+        },
+        "ffprobe": {
+          "name": "ffprobe",
+          "size": null,
+          "sha256": null
+        }
+      }
+    },
+    "macos-x64": {
+      "version": "9.1",
+      "status": "pending",
+      "source": null,
+      "license": null,
+      "configuration": null,
+      "files": {
+        "ffmpeg": {
+          "name": "ffmpeg",
+          "size": null,
+          "sha256": null
+        },
+        "ffprobe": {
+          "name": "ffprobe",
+          "size": null,
+          "sha256": null
+        }
+      }
+    }
+  }
+}
