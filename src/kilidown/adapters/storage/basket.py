@@ -2,6 +2,7 @@
 
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,9 +10,11 @@ from pydantic import StrictInt, ValidationError
 
 from kilidown.adapters.auth import private_dir
 from kilidown.core.basket import Basket, RevisionConflict
+from kilidown.core.basket_preview import BasketPreview
 from kilidown.core.spawner import FileLock
 from kilidown.core.template import home, within
-from kilidown.schemas import DTO
+from kilidown.domain import digest, require
+from kilidown.schemas import DTO, RequestKey
 
 MAX_DRAFT_BYTES = 8 * 1024 * 1024
 SCHEMA_VERSION = 1
@@ -24,6 +27,46 @@ _CREDENTIAL = re.compile(
 class _Document(DTO):
     schema_version: StrictInt
     basket: Basket
+
+
+class Submission(DTO, frozen=True):
+    schema_version: StrictInt = SCHEMA_VERSION
+    idempotency_key: RequestKey
+    plan_digest: str
+    preview: BasketPreview
+    receipt: dict | None = None
+
+
+def _check_private(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            require(not _CREDENTIAL.search(key + ":"), "INVALID_INPUT")
+            _check_private(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_private(item)
+    elif isinstance(value, str):
+        require(not _CREDENTIAL.search(value), "INVALID_INPUT", "提交禁止保存链接或凭据")
+
+
+def _decode_submission(data):
+    record = Submission.model_validate_json(data, strict=True)
+    require(
+        "schema_version" in record.model_fields_set and record.schema_version == SCHEMA_VERSION,
+        "CONFLICT",
+    )
+    require(record.preview.plan_digest == record.plan_digest, "CONFLICT", "提交快照摘要不匹配")
+    _check_private(record.idempotency_key)
+    _check_private(record.preview.model_dump(mode="json"))
+    for target in record.preview.targets:
+        _check_private(target.options)
+        _check_private(target.asset_plan)
+    if record.receipt is not None:
+        receipt = record.receipt.copy()
+        require(receipt["idempotency_key"] == record.idempotency_key, "CONFLICT")
+        require(receipt.pop("job_resource_uri") == "kilidown://jobs/" + receipt["job_id"], "CONFLICT")
+        _check_private(receipt)
+    return record
 
 
 def _decode(data: bytes) -> Basket:
@@ -105,6 +148,39 @@ class BasketStore:
     def load(self) -> Basket:
         with FileLock(self.root / "basket.lock"):
             return self._load_locked()
+
+    @contextmanager
+    def submission(self, key: str):
+        """Hold the draft lock across validation, freeze, enqueue and receipt replacement."""
+        with FileLock(self.root / "basket.lock"):
+            path = within(home(), self.root / f"basket.submit.{digest(key)}.json")
+            try:
+                with path.open("rb") as stream:
+                    data = stream.read(MAX_DRAFT_BYTES + 1)
+            except FileNotFoundError:
+                record = None
+            else:
+                require(len(data) <= MAX_DRAFT_BYTES, "INVALID_INPUT")
+                record = _decode_submission(data)
+                require(record.idempotency_key == key, "CONFLICT")
+
+            def persist(value: Submission):
+                nonlocal record
+                require(value.idempotency_key == key, "CONFLICT")
+                if record is not None:
+                    require(
+                        record.receipt is None and value.plan_digest == record.plan_digest, "CONFLICT"
+                    )
+                data = value.model_dump_json().encode()
+                # Reserve room for Client.receipt before accepting a new snapshot.
+                limit = MAX_DRAFT_BYTES if value.receipt is not None else MAX_DRAFT_BYTES - 4096
+                require(len(data) <= limit, "INVALID_INPUT", "快照过大，请分篮")
+                checked = _decode_submission(data)
+                _replace(path, data)
+                record = checked
+                return record
+
+            yield self._load_locked(), record, persist
 
     def save(self, basket: Basket, *, expected_revision: int) -> Basket:
         if type(basket) is not Basket:
