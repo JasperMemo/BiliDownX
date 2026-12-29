@@ -1,6 +1,7 @@
+from fractions import Fraction
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from kilidown.domain import normalize
 
@@ -149,3 +150,47 @@ class Result(DTO):
         if extra:
             obj["data"] = extra
         return cls.model_validate(obj)
+
+
+class TrackConstraints(DTO):
+    model_config = ConfigDict(frozen=True, strict=True)
+
+    codec: Literal["AVC", "HEVC", "AV1"] | None = None
+    height: int | None = Field(default=None, gt=0)
+    fps: str | None = Field(default=None, pattern=r"^[0-9]{1,10}(?:[./][0-9]{1,10})?$")
+    dynamic_range: Literal["SDR", "HDR", "HDR10", "HDR10+", "HLG", "PQ", "DV", "Dolby Vision"] | None = (
+        None
+    )
+    audio_codec: Literal["AAC", "FLAC", "E-AC-3", "AC-3", "Opus"] | None = None
+    audio_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_constraints(self):
+        if all(getattr(self, key) is None for key in TrackConstraints.model_fields):
+            raise ValueError("At least one track constraint is required")
+        if self.fps and (int(self.fps.partition("/")[2] or 1) == 0 or Fraction(self.fps) <= 0):
+            raise ValueError("Invalid frame rate")
+        return self
+
+
+class TrackSelectionSnapshot(TrackConstraints):
+    """Server-owned choice for a single part. Account keys are opaque identifiers."""
+
+    schema_version: Literal[1]
+    bvid: RequestKey
+    cid: int = Field(gt=0)
+    account_key: RequestKey
+    strict: bool = True
+    confirmed_fallbacks: tuple[TrackConstraints, ...] = Field(default=(), strict=False)
+    allow_transcode: bool = False
+    resume_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def check_fallbacks(self):
+        for fallback in self.confirmed_fallbacks:
+            if any(
+                (getattr(self, key) is None) != (getattr(fallback, key) is None)
+                for key in TrackConstraints.model_fields
+            ):
+                raise ValueError("Confirmed alternatives must specify the same dimensions")
+        return self
