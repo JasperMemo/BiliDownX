@@ -71,8 +71,18 @@ def test_demo_static_server_and_imports():
                 response = connection.getresponse()
                 assert response.status == 200, path
                 assert response.getheader("Cache-Control") == "no-store"
+                if path.endswith((".js", ".mjs")):
+                    assert response.headers.get_content_type() in {
+                        "text/javascript",
+                        "application/javascript",
+                    }
                 assert response.read() == demo["FILES"][path.split("?")[0]].read_bytes()
-            for path in ("/static/demo.py", "/static/../pyproject.toml", "/api/bootstrap"):
+            for path in (
+                "/static/demo.py",
+                "/static/../pyproject.toml",
+                "/api/bootstrap",
+                "/static/features/basket/basket.test.mjs",
+            ):
                 connection.request("GET", path)
                 response = connection.getresponse()
                 assert response.status == 404
@@ -83,7 +93,9 @@ def test_demo_static_server_and_imports():
             thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)
+@pytest.mark.parametrize(
+    "script", sorted(WEB.rglob("*.js")) + sorted(WEB.rglob("*.mjs")), ids=lambda path: path.name
+)
 def test_js_syntax(script):
     if not NODE:
         pytest.skip("Node.js required for syntax checks")
@@ -107,7 +119,8 @@ def test_api_envelopes_and_csrf():
         assert.equal(calls[0].headers["X-Kilidown-Token"], undefined);
         for (const path of ["/auth/qr/start", "/auth/qr/poll", "/auth/logout", "/inspect",
             "/jobs", "/jobs/x/pause", "/jobs/x/resume", "/jobs/x/cancel", "/batch/validate",
-            "/batch/submit", "/library/verify", "/presets", "/presets/custom"]) {
+            "/explore", "/basket/edit", "/basket/preview", "/basket/submit", "/tracks/plan",
+            "/library/locate", "/library/repair", "/batch/submit", "/library/verify", "/presets", "/presets/custom"]) {
           const method = path.endsWith("/custom") ? "PUT" : "POST";
           await client.request(path, {sample:true}, method);
           const call = calls.at(-1);
