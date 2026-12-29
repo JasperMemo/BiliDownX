@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import stat
+import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -17,17 +19,24 @@ from PIL import Image, UnidentifiedImageError
 from kilidown.core.template import root_for, units, within
 from kilidown.domain import Failure, digest, require
 
-from .formats import MediaSource as MediaSource
-from .formats import MuxPlan as MuxPlan
-from .formats import (
-    convert_cover,
-    danmaku_ass,
-    parse_xml,
-)
-from .formats import inspect_media as inspect_media
-from .formats import mux_args as mux_args
-from .formats import mux_media as mux_media
-from .formats import plan_mux as plan_mux
+
+def __getattr__(name):
+    # Media tools load the platform process adapter. Storage and replay do not need it.
+    if name in {
+        "MediaSource",
+        "MuxPlan",
+        "inspect_media",
+        "mux_args",
+        "mux_media",
+        "plan_mux",
+        "convert_cover",
+        "danmaku_ass",
+        "parse_xml",
+    }:
+        from . import formats
+
+        return getattr(formats, name)
+    raise AttributeError(name)
 
 
 def atomic(path, content):
@@ -40,9 +49,57 @@ def atomic(path, content):
     return path
 
 
+def open_read(path, flags):
+    """File opener for hashing. Deny concurrent writes and deletion on Windows."""
+    if sys.platform == "darwin":
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    require(sys.platform == "win32", "PATH_INVALID")
+    import msvcrt
+
+    import pywintypes
+    import win32con
+    import win32file
+
+    try:
+        handle = win32file.CreateFile(
+            path,
+            win32con.GENERIC_READ,
+            win32con.FILE_SHARE_READ,
+            None,
+            win32con.OPEN_EXISTING,
+            win32file.FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    except pywintypes.error as exc:
+        raise OSError("Cannot lock file for reading") from exc
+    fd = msvcrt.open_osfhandle(int(handle), flags)
+    handle.Detach()  # Ownership transferred to the Python file object.
+    return fd
+
+
+def file_state(info):
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_nlink == 1
+        and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+        "PATH_INVALID",
+    )
+    require(info.st_ino != 0, "CHANGED_DURING_SCAN")
+    # Windows lstat and fstat disagree on ctime after a rename. Compare birth time there.
+    timestamp = info.st_birthtime_ns if sys.platform == "win32" else info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp
+
+
 def fingerprint(path):
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
+    with open(path, "rb", opener=open_read) as f:
+        before = file_state(os.fstat(f.fileno()))
+        require(before == file_state(path.lstat()), "CHANGED_DURING_SCAN")
+        value = hashlib.file_digest(f, "sha256").hexdigest()
+        require(
+            before == file_state(os.fstat(f.fileno())) == file_state(path.lstat()),
+            "CHANGED_DURING_SCAN",
+        )
+        return value
 
 
 def verified(asset, full=True):
@@ -94,6 +151,8 @@ class Sidecars:
         self.tick = tick
 
     def produce(self, media, work, assets, missing, *, existing=None, dimensions=None):
+        from .formats import convert_cover, danmaku_ass, parse_xml
+
         files, warnings = [], []
         existing = existing or {}
         raw_xml = None
@@ -231,8 +290,26 @@ def manifest(media, spec, archive_id, directory, files, warnings):
     return {"entries": entries, "warnings": warnings}
 
 
+def _publish_exclusive(src, dst):
+    """One namespace operation so a crash never leaves two hard links to reconcile."""
+    if sys.platform == "win32":
+        src.rename(dst)
+    elif sys.platform == "darwin":
+        import ctypes
+
+        # macOS 真机行为待原生 runner 复验。
+        rename = ctypes.CDLL(None, use_errno=True).renamex_np
+        rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(os.fsencode(src), os.fsencode(dst), 0x00000004):  # RENAME_EXCL
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+    else:
+        raise Failure("PATH_INVALID", f"Unsupported platform: {sys.platform}")
+
+
 def commit(store, task, plan, inject=None):
-    """Idempotent after a crash with a persisted 'publishing' intent. Windows rename never overwrites."""
+    """Idempotent after a crash with a persisted 'publishing' intent. Exclusive on NTFS and APFS."""
     require(plan["entries"], "VERIFY")
     assets = []
     for step in plan["entries"]:
@@ -244,11 +321,17 @@ def commit(store, task, plan, inject=None):
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.exists():
             require(not dst.exists(), "ALREADY_EXISTS")
+            before = file_state(src.lstat())
+            require(before[2] == a["bytes"], "VERIFY")
             require(fingerprint(src) == a["sha256"], "VERIFY")
             # Hashing a large file can outlive the lease. Fence again immediately before publication.
             store.tick(task, "publishing", committing=True)
             try:
-                within(root, src).rename(within(root, dst))
+                within(root, src)
+                within(root, dst)
+                require(before == file_state(src.lstat()), "CHANGED_DURING_SCAN")
+                _publish_exclusive(src, dst)
+                require(file_state(dst.lstat())[:4] == before[:4], "CHANGED_DURING_SCAN")
             except FileExistsError:
                 raise Failure("ALREADY_EXISTS") from None
         else:

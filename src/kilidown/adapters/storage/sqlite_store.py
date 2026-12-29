@@ -10,11 +10,6 @@ import uuid
 from collections import Counter
 from contextlib import closing, contextmanager
 
-import win32api
-import win32con
-import win32file
-
-from kilidown.adapters.auth import redact
 from kilidown.core.template import home, within
 from kilidown.domain import Failure, aggregate_state, digest, require
 
@@ -40,8 +35,10 @@ def _error_json(c, input_id, status, error):
     data = error.data()
     payload = {key: data[key] for key in ("code", "message", "retryable", "retry_after_sec")}
     message = payload["message"]
-    if redact(message) != message or re.search(
-        r"(?i)token|authorization|bearer|password|credential|dedeuserid|\bsid\s*=", message
+    if re.search(
+        r"(?i)cookie|sessdata|bili_jct|buvid\d|qrcode_key|w_rid|https?://|"
+        r"token|authorization|bearer|password|credential|dedeuserid|\bsid\s*=",
+        message,
     ):
         payload["message"] = "[redacted]"
     if status == "failed":
@@ -109,12 +106,6 @@ class Store:
         self.path = path or home() / "kilidown.db"
         within(self.path.parent, self.path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        require(
-            win32file.GetDriveType(self.path.anchor) == win32con.DRIVE_FIXED
-            and win32api.GetVolumeInformation(self.path.anchor)[4] == "NTFS",
-            "PATH_INVALID",
-            "Local NTFS required",
-        )
         with closing(self.connect()) as c:
             v = c.execute("PRAGMA user_version").fetchone()[0]
             require(v in (0, 1, 2), "CONFLICT", "Unsupported database version")
@@ -123,6 +114,7 @@ class Store:
 
     def connect(self):
         require(safe_sqlite(), "SQLITE_UNSAFE")
+        within(self.path.parent, self.path)
         c = sqlite3.connect(self.path, autocommit=True, timeout=0.5)
         c.row_factory = sqlite3.Row
         try:

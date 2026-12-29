@@ -1,20 +1,16 @@
 """Offline structured intent validation. No API calls, job creation or output writes here."""
 
 import json
-import os
 import re
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import parse_qs, urlsplit
 
-import win32con
-import win32file
 from pydantic import Field, StrictInt
 
-from kilidown.core.presets import snapshot
-from kilidown.core.template import within
 from kilidown.domain import Failure, digest, normalize, require
+from kilidown.ports.volumes import within
 from kilidown.schemas import DTO, Overrides, Preset, Request
 
 MAX_INPUTS = 500
@@ -165,10 +161,7 @@ def yaml_document(text):
 def load_manifest(path):
     file = Path(path).absolute()
     require(
-        file.suffix.lower() in {".json", ".jsonl", ".yaml", ".yml"}
-        and not file.drive.startswith("\\\\")
-        and win32file.GetDriveType(file.anchor) == win32con.DRIVE_FIXED
-        and all(":" not in p and not os.path.isreserved(p) for p in file.parts[1:]),
+        file.suffix.lower() in {".json", ".jsonl", ".yaml", ".yml"},
         "PATH_INVALID",
     )
     file = within(file.parent, file)
@@ -206,6 +199,8 @@ def parse_manifest(blob, fmt):
 
 def plan(manifest, overrides=None, limit=None):
     """CLI overrides win over per-item fields, then file defaults, then the local preset."""
+    from kilidown.core.presets import snapshot
+
     require(limit is None or 1 <= limit <= MAX_ITEMS)
     budget = min(manifest.max_items, limit if limit is not None else MAX_ITEMS)
     require(1 <= budget <= MAX_ITEMS and len(manifest.items) <= budget)
