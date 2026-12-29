@@ -7,17 +7,13 @@ import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
-import uuid
 from importlib.metadata import version
 from pathlib import Path
 
-import win32job
-
 from kilidown.adapters.downloaders.tools import NAMES, resolve_tools
-from kilidown.core.template import local_environment, within
 from kilidown.domain import Capabilities, Failure, digest, require
+from kilidown.ports.processes import engine_path, engine_process, launch_options, windows
 from kilidown.schemas import PRESETS
 
 
@@ -25,7 +21,7 @@ def binary(name):
     if name in NAMES:
         return str(resolve_tools()[name])
     require(name in ("yutto", "yt-dlp"), "ENGINE_MISSING")
-    path = Path(sys.executable).parent / (name + ".exe")
+    path = Path(sys.executable).parent / (name + ".exe" if windows() else name)
     require(path.is_file(), "ENGINE_MISSING")
     return str(path)
 
@@ -38,10 +34,9 @@ def space(work, estimate=0):
 
 
 def run_tree(argv, work, tick, store):
-    job = win32job.CreateJobObject(None, "Kilidown-" + uuid.uuid4().hex)
-    info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
-    info["BasicLimitInformation"]["LimitFlags"] |= win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+    path = engine_path()
+    from kilidown.core.template import local_environment
+
     env = {
         k: v
         for k, v in os.environ.items()
@@ -60,34 +55,18 @@ def run_tree(argv, work, tick, store):
     }
     env.update(local_environment())
     env.update(
-        PATH=os.pathsep.join(
-            [
-                str(Path(sys.executable).parent),
-                str(Path(os.environ["SYSTEMROOT"]) / "System32"),
-            ]
-        ),
+        PATH=path,
         PYTHONUTF8="1",
         PYTHONIOENCODING="utf-8",
         NO_PROXY="*",
         NO_COLOR="1",
     )
-    # Gate execution until the kill-on-close job owns the complete engine tree.
-    gate = "import sys,subprocess;sys.exit(subprocess.call(sys.argv[1:],stdin=subprocess.DEVNULL) if sys.stdin.buffer.read(1)==b'1' else 1)"
-    proc = subprocess.Popen(
-        [sys.executable, "-B", "-I", "-c", gate, *argv],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        env=env,
-        cwd=work,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        close_fds=True,
-    )
+
     risk = []
 
-    def consume():
+    def consume(output):
         # No external command output is written to logs or forwarded to MCP.
-        while line := proc.stdout.readline(8192):
+        while line := output.readline(8192):
             if not risk:
                 if re.search(rb"(?<!\d)-352(?!\d)", line):
                     risk.append("RISK_CONTROL_352")
@@ -96,12 +75,7 @@ def run_tree(argv, work, tick, store):
                 ):
                     risk.append("RATE_LIMITED_412")
 
-    reader = threading.Thread(target=consume, daemon=True)
-    try:
-        win32job.AssignProcessToJobObject(job, int(proc._handle))
-        reader.start()
-        proc.stdin.write(b"1")
-        proc.stdin.close()
+    with engine_process(argv, work, env, consume) as proc:
         start = time.monotonic()
         while proc.poll() is None:
             if risk:
@@ -113,24 +87,13 @@ def run_tree(argv, work, tick, store):
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
                 pass
-        reader.join(2)
-        if risk:
-            raise store.hit(risk[0])
-        require(
-            proc.returncode == 0,
-            "ENGINE_FAILED",
-            "Downloader failed. Verify login, entitlement and engine health.",
-        )
-    finally:
-        job.Close()
-        if not proc.stdin.closed:
-            proc.stdin.close()
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=10)
-        if reader.ident:
-            reader.join(3)
-        proc.stdout.close()
+    if risk:
+        raise store.hit(risk[0])
+    require(
+        proc.returncode == 0,
+        "ENGINE_FAILED",
+        "Downloader failed. Verify login, entitlement and engine health.",
+    )
 
 
 class Engine:
@@ -141,6 +104,8 @@ class Engine:
         self.store = store
 
     def execute(self, media, work, preset, cookies, tick):
+        from kilidown.core.template import within
+
         cfg = PRESETS[preset]
         require(cfg["mode"] != "assets_only")
         if preset == "archive_4k":
@@ -184,6 +149,8 @@ class YuttoAdapter(Engine):
     name = "yutto"
 
     def argv(self, media, work, preset, path):
+        from kilidown.core.template import within
+
         config = work / "isolated.toml"
         if not config.exists():
             with config.open("x", encoding="utf8") as f:
@@ -295,6 +262,8 @@ ENGINES = {"yutto": YuttoAdapter, "yt_dlp": YtDlpAdapter}
 
 
 def checkpoint(base, media, preset, engine, formats):
+    from kilidown.core.template import within
+
     tracks = sorted(formats["tracks"], key=digest)
     signature = {
         "cid": media.cid,
@@ -336,7 +305,7 @@ def probe(path, preset, duration=0, *, audio_codec="aac", deep=False):
             capture_output=True,
             timeout=600 if deep else 30,
             check=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
+            **launch_options(),
         )
         obj = json.loads(data.stdout)
         streams = obj["streams"]

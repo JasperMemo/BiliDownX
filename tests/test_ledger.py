@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 
 import pytest
-import win32api
 
 from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
 from kilidown.core.client import doctor
@@ -102,9 +101,14 @@ def test_active_unique_epoch_and_control(store):
     assert store.control(jid, "retry_failed")["counts"] == {"completed": 1, "queued": 1}
 
 
-def test_guarded_windows_lock():
+def test_guarded_lock():
     with FileLock("worker.lock") as lock:
-        assert not win32api.GetHandleInformation(lock.handle) & 1
+        if sys.platform == "win32":
+            import win32api
+
+            assert not win32api.GetHandleInformation(lock.handle) & 1
+        else:
+            assert not os.get_inheritable(lock.handle)
         assert not FileLock("worker.lock").acquire()
         p = subprocess.run(
             [
@@ -163,3 +167,23 @@ def test_actual_worker_recovers_offline_after_parent(tmp_path, store):
     assert store.status(jid)["items"][0]["error"]["code"] == "ERR_AUTH_EXPIRED"
     with pytest.raises(Failure):
         store.tick(old)
+
+
+def test_worker_releases_at_thirty_seconds(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from kilidown.core import worker
+
+    times = iter([0, 29.999, 30])
+    sleeps = []
+
+    def observe(delay):
+        assert not FileLock("worker.lock").acquire()
+        sleeps.append(delay)
+
+    clock = SimpleNamespace(monotonic=lambda: next(times), sleep=observe)
+    monkeypatch.setattr(worker, "time", clock)
+    assert worker.Worker().run()
+    assert sleeps == [0.35]
+    with FileLock("worker.lock"):
+        pass
