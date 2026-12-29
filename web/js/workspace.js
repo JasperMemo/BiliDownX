@@ -1,4 +1,4 @@
-import { codecCandidates, codecHint, collection, offlinePreview, parseParts, qualityNames, time } from "./model.js";
+import { codecCandidates, codecHint, collection, offlinePreview, parseParts, pathPreview, qualityNames, time } from "./model.js";
 import { $, $$, assetFields, badge, busy, empty, errorText, esc, feedback, icon,
   options, presetLabel, readAssets, toast } from "./ui.js";
 
@@ -76,6 +76,8 @@ function batch(node, api, submitted) {
         feedback(message, "静态校验通过，远端内容将在任务中展开");
         report.innerHTML = `<div class="notice">
           ${esc(offlinePreview(data))}
+          ${(data.path_previews || (data.path_preview ? [data.path_preview] : [])).map(path =>
+            `<div>${esc(path.preset)} · ${esc(pathPreview(path))}</div>`).join("")}
           <div class="tags">${(data.source_kinds || []).map(k => badge(k, "blue")).join("")}</div>
           ${(data.items || data.details || []).map(i => `<div>${esc(i.input ?? JSON.stringify(i))} ${esc(i.preset)}</div>`).join("")}
         </div>`;
@@ -163,7 +165,7 @@ export function workspace(app) {
   const { api } = app;
   const result = $("#result"), input = $("#source"), form = $("#inspect"), dialog = $("#create");
   const download = $("#download"), message = $(".feedback", form), plan = $(".feedback", download);
-  let current, seq = 0, submitting = false;
+  let current, preset, seq = 0, planRevision = 0, submitting = false;
 
   function submitted(data) {
     if (dialog.open) dialog.close();
@@ -193,12 +195,34 @@ export function workspace(app) {
     app.show("workspace");
     form.requestSubmit();
   };
-  function refreshOptions(name = app.defaultPreset) {
-    const preset = app.presets.find(p => p.preset_id === name) || app.presets[0];
-    const entries = Object.fromEntries(app.presets.map(p => [p.preset_id, presetLabel(p)]));
-    $("#options").innerHTML = `<label>下载预设<select name="preset">${options(entries, preset.preset_id)}</select></label>${assetFields(preset)}`;
-    download.elements.preset.onchange = e => refreshOptions(e.target.value);
+  function invalidatePlan() {
+    planRevision++;
     feedback(plan);
+  }
+  function showPath() {
+    const node = $("#output-path");
+    const page = current?.page;
+    const selected = !current?.invalid && (!Array.isArray(current?.parts) || current.parts.includes(page));
+    node.textContent = pathPreview(current?.target, selected && current?.sample, page);
+    node.hidden = !node.textContent;
+  }
+  function refreshOptions(name = app.defaultPreset) {
+    preset = app.presets.find(p => p.preset_id === name) || app.presets[0];
+    const entries = Object.fromEntries(app.presets.map(p => [p.preset_id, presetLabel(p)]));
+    $("#options").innerHTML = `<label>下载预设<select name="preset">${options(entries, preset.preset_id)}</select></label>
+      <small id="output-path" role="status" hidden></small>${assetFields(preset)}`;
+    download.elements.preset.onchange = e => refreshOptions(e.target.value);
+    if (current) {
+      current.sample = null;
+      current.target = presetTarget();
+      showPath();
+    }
+    invalidatePlan();
+  }
+  function presetTarget(path) {
+    const root = path?.root_id === preset.root_id ? path.root :
+      preset.root_id === "default" ? app.boot?.default_root : preset.root;
+    return { ...preset, preset: preset.preset_id, root };
   }
   function ready() {
     for (const btn of $$(".submit button", download)) btn.disabled = !current || current.invalid || submitting;
@@ -206,6 +230,7 @@ export function workspace(app) {
   function reset() {
     seq++;
     current = null;
+    showPath();
     feedback(message);
     feedback(plan);
     result.innerHTML = empty("等待解析", "输入视频或集合链接后，在这里选择要归档的内容。", "video");
@@ -230,7 +255,8 @@ export function workspace(app) {
     if (panel) bindEncoding(panel);
     const image = $("img", result);
     if (image) image.onerror = () => image.remove();
-    current = { source, data, grouped, total };
+    current = { source, total, page: data.p_index, sample: data.path_preview, target: presetTarget(data.path_preview) };
+    showPath();
     if (grouped || fixedPart || total === 1) {
       result.insertAdjacentHTML("beforeend", `<div class="panel padded stack">
         <h2>${icon("list")}${grouped ? "集合展开" : "当前分 P"}</h2>
@@ -252,10 +278,11 @@ export function workspace(app) {
     </div>`);
     const range = $("#range"), all = $("#all"), boxes = $$(".scroll input", result);
     const sync = () => {
-      feedback(plan);
+      invalidatePlan();
       const note = $(".parts .feedback");
       try {
         const parts = parseParts(range.value.trim(), total);
+        current.parts = parts;
         current.invalid = false;
         feedback(note);
         const selected = parts === "all" ? total : parts.length;
@@ -274,6 +301,7 @@ export function workspace(app) {
         $("#selected").textContent = "请检查范围";
         feedback(note, err.message, true);
       }
+      showPath();
       ready();
     };
     range.oninput = sync;
@@ -322,11 +350,11 @@ export function workspace(app) {
       ready();
     }
   };
-  download.oninput = () => feedback(plan);
+  download.oninput = invalidatePlan;
   download.onsubmit = async e => {
     e.preventDefault();
     if (!current || submitting) return;
-    const f = download.elements, dry = e.submitter?.value !== "go", rev = seq;
+    const f = download.elements, dry = e.submitter?.value !== "go", rev = seq, revision = planRevision;
     const body = { inputs: [current.source], preset: f.preset.value, ...readAssets(download), dry_run: dry };
     const button = e.submitter || $(".submit button");
     try {
@@ -347,10 +375,15 @@ export function workspace(app) {
       feedback(plan, dry ? "正在校验…" : "正在提交…");
       const receipt = await api.request("/jobs", body);
       if (!dry) submitted(receipt);
-      if (rev === seq) feedback(plan, dry ?
+      if (rev !== seq || (dry && revision !== planRevision)) return;
+      if (dry && receipt.path_preview) {
+        current.target = receipt.path_preview;
+        showPath();
+      }
+      feedback(plan, dry ?
         `试跑通过 · ${body.preset} · ${offlinePreview(receipt)}${body.parts ? " · 分 P " + body.parts : ""}` : "");
     } catch (err) {
-      if (rev === seq) feedback(plan, errorText(err), true);
+      if (rev === seq && (!dry || revision === planRevision)) feedback(plan, errorText(err), true);
     } finally {
       submitting = false;
       busy(button, false);

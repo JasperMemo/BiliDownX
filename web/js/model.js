@@ -45,6 +45,16 @@ export function parseParts(input, total) {
   }
   return [...parts].sort((a, b) => a - b);
 }
+export function pathPreview(target, sample, page) {
+  if (!target?.naming_template || !target.root) return "";
+  const location = `授权根目录 ${target.root} · 模板 ${target.naming_template}`;
+  if (!sample?.sample_directory || !page ||
+      !["preset", "base", "root_id", "root", "naming_template"].every(key => sample[key] === target[key])) {
+    return location;
+  }
+  return `样例目录（P${page}） ${sample.sample_directory} · 成品清晰度、编码、文件名、扩展名和体积待定，最终路径可能变化。`;
+}
+
 export function offlinePreview(receipt) {
   const count = receipt.accepted_inputs ?? receipt.inputs?.length ?? receipt.items?.length ?? "未知";
   return `输入数 ${count} · 未展开 · 目标数待定 · 未创建任务` +

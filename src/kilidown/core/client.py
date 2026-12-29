@@ -17,7 +17,7 @@ from kilidown.adapters.auth import Vault, identity
 from kilidown.adapters.storage.sqlite_store import Store, safe_sqlite
 from kilidown.core.presets import snapshot
 from kilidown.core.spawner import ensure_worker, managed
-from kilidown.core.template import home, local_environment, root_for, within
+from kilidown.core.template import home, local_environment, render, root_for, within
 from kilidown.domain import TERMINAL, Failure, normalize, require
 from kilidown.schemas import Request
 
@@ -91,6 +91,10 @@ def asset_view(record):
     return a
 
 
+def _path_preview(spec):
+    return {key: spec[key] for key in ("preset", "base", "root_id", "root", "naming_template")}
+
+
 class Client:
     def __init__(self, store=None, vault=None):
         self.store = store or Store()
@@ -148,6 +152,17 @@ class Client:
                 self.store.one("SELECT 1 FROM downloaded_assets WHERE bvid=? AND cid=?", (m.bvid, m.cid))
             ),
         }
+        try:
+            spec = snapshot(Request(inputs=[m.url]))
+            result["path_preview"] = _path_preview(spec)
+            if m.title and m.uploader and m.pubdate:
+                directory = render(
+                    Path(spec["root"]), spec["naming_template"], m, spec["preset"], base=spec["base"]
+                )
+                result["path_preview"]["sample_directory"] = str(directory)
+        except Failure, OSError:
+            # Local output constraints must not prevent inspecting the remote media.
+            pass
         if include_pages:
             result["cover"] = m.cover
             result["inspected_part"] = {
@@ -206,6 +221,7 @@ class Client:
                 "naming_template": spec["naming_template"],
                 "effective": {key: spec[key] for key in ("assets", "format", "engine", "base")},
                 "preview": "Unresolved until inspection",
+                "path_preview": _path_preview(spec),
             }
         job = self.store.submit(spec, request.idempotency_key, self.vault.session()["generation"])
         return self.receipt(job)
@@ -219,7 +235,17 @@ class Client:
         spec = plan(manifest, overrides, limit)
         TypeAdapter(RequestKey | None).validate_python(key)
         if dry_run:
-            return summary(spec, "dry_run")
+            result = summary(spec, "dry_run")
+            paths = []
+            for item in spec["batch"]:
+                path = _path_preview(item["options"])
+                if path not in paths:
+                    paths.append(path)
+            if len(paths) == 1:
+                result["path_preview"] = paths[0]
+            else:
+                result["path_previews"] = paths
+            return result
         job = self.store.submit(spec, key, self.vault.session()["generation"])
         return self.receipt(job)
 
