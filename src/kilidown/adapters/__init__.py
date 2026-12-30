@@ -1,1 +1,0 @@
-"""Local platform adapters."""
